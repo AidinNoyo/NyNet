@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_bg_off"
+    android:gravity="center"
+    android:orientation="vertical"
+    android:padding="6dp">
+
+    <FrameLayout
+        android:id="@+id/btn_toggle"
+        android:layout_width="42dp"
+        android:layout_height="42dp"
+        android:background="@drawable/widget_power_off"
+        android:clickable="true"
+        android:focusable="true">
+
+        <ProgressBar
+            android:id="@+id/progress_connecting"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:indeterminate="true"
+            android:indeterminateDrawable="@drawable/widget_connecting_ring"
+            android:visibility="gone" />
+
+        <ImageView
+            android:id="@+id/img_power"
+            android:layout_width="22dp"
+            android:layout_height="22dp"
+            android:layout_gravity="center"
+            android:contentDescription="Toggle VPN"
+            android:src="@drawable/ic_widget_power"
+            android:tint="@color/widget_text_primary" />
+    </FrameLayout>
+
+    <TextView
+        android:id="@+id/txt_state_badge"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="3dp"
+        android:text="OFF"
+        android:textColor="@color/widget_text_secondary"
+        android:textSize="9sp"
+        android:textStyle="bold" />
+</LinearLayout>

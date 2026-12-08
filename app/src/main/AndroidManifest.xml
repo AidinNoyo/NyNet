@@ -40,5 +40,57 @@
             <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
         </service>
             <receiver android:name=".service.NyNetActionReceiver" android:exported="false" />
+    
+        <receiver
+            android:name=".widget.NyNetMiniWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_mini_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/nynet_widget_1x1_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.NyNetCompactWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_compact_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/nynet_widget_2x1_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.NyNetBarWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_bar_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/nynet_widget_4x1_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.NyNetDashboardWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_dash_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/nynet_widget_4x2_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.NyNetWidgetActionReceiver"
+            android:exported="false" />
     </application>
 </manifest>

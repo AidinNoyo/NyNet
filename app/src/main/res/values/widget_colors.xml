@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="widget_bg_obsidian">#090D16</color>
+    <color name="widget_surface_card">#121927</color>
+    <color name="widget_surface_elevated">#1A2336</color>
+    <color name="widget_emerald">#00E5A3</color>
+    <color name="widget_emerald_dark">#00B884</color>
+    <color name="widget_on_emerald">#032118</color>
+    <color name="widget_cyan">#38BDF8</color>
+    <color name="widget_amber">#F59E0B</color>
+    <color name="widget_rose">#F43F5E</color>
+    <color name="widget_text_primary">#F1F5F9</color>
+    <color name="widget_text_secondary">#94A3B8</color>
+    <color name="widget_border_subtle">#233047</color>
+</resources>

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_mini_name">NyNet Quick Toggle (1x1)</string>
+    <string name="widget_mini_desc">One-tap VPN power button with live status</string>
+    <string name="widget_compact_name">NyNet Compact (2x1)</string>
+    <string name="widget_compact_desc">Toggle VPN and switch to next server</string>
+    <string name="widget_bar_name">NyNet Control Bar (4x1)</string>
+    <string name="widget_bar_desc">Toggle VPN, switch servers, and check status</string>
+    <string name="widget_dash_name">NyNet Dashboard (4x2)</string>
+    <string name="widget_dash_desc">Full VPN control, live speeds, and server switcher</string>
+</resources>

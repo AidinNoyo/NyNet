@@ -1,5 +1,6 @@
 package org.ny.Nynet.service
 
+import org.ny.Nynet.widget.NyNetWidgetUpdater
 import android.app.*
 import android.content.ComponentName
 import android.content.Context
@@ -99,6 +100,7 @@ class NyNetVpnService : VpnService() {
                 val st = _stats.value.state
                 if (st != ConnectionState.DISCONNECTED) {
                     getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotif(st, shouldFloat = false))
+                    NyNetWidgetUpdater.updateTraffic(applicationContext)
                 }
             }
             ACTION_START -> startTunnel()
@@ -120,6 +122,7 @@ class NyNetVpnService : VpnService() {
         if (cfg == null) {
             // startForegroundService() requires startForeground() even if we bail out right away.
             enterForeground(buildNotif(ConnectionState.CONNECTING, shouldFloat = false))
+            NyNetWidgetUpdater.updateAll(applicationContext)
             stopTunnel("No config selected")
             return
         }
@@ -135,6 +138,7 @@ class NyNetVpnService : VpnService() {
         val lan = repo.lanShareEnabled.value; val httpPort = repo.httpProxyPort.value; val socksPort = repo.socksProxyPort.value
         _stats.value = VpnRuntimeStats(ConnectionState.CONNECTING, cfg.id, coreLoaded = bridge.isCoreAvailable(), lanShareActive = lan, httpProxyPort = httpPort, statusMessage = "Connecting to ${cfg.name}...")
         enterForeground(buildNotif(ConnectionState.CONNECTING, shouldFloat = false))
+        NyNetWidgetUpdater.updateAll(applicationContext)
 
         startJob = scope.launch {
             runCatching {
@@ -159,7 +163,9 @@ class NyNetVpnService : VpnService() {
                 }
                 _stats.value = VpnRuntimeStats(ConnectionState.CONNECTED, cfg.id, coreLoaded = coreOk, lanShareActive = lan, httpProxyPort = httpPort, statusMessage = msg)
                 getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotif(ConnectionState.CONNECTED, shouldFloat = true))
+                NyNetWidgetUpdater.updateTraffic(applicationContext)
                 runCatching { TileService.requestListeningState(applicationContext, ComponentName(applicationContext, NyNetTileService::class.java)) }
+                NyNetWidgetUpdater.updateAll(applicationContext)
                 startTrafficLoop(cfg.id, coreOk, myGen)
             }.onFailure {
                 if (it is CancellationException) throw it
@@ -197,6 +203,7 @@ class NyNetVpnService : VpnService() {
                 // Never re-post the notification after the tunnel has been stopped (avoids ghost notifications).
                 if ((hadFlow || sec % 2L == 0L) && _stats.value.state == ConnectionState.CONNECTED) {
                     getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotif(ConnectionState.CONNECTED, shouldFloat = false))
+                    NyNetWidgetUpdater.updateTraffic(applicationContext)
                 }
             }
         }
@@ -209,6 +216,7 @@ class NyNetVpnService : VpnService() {
         repo.flushTraffic()
         _stats.value = VpnRuntimeStats(ConnectionState.DISCONNECTED, coreLoaded = bridge.isCoreAvailable(), statusMessage = message)
         runCatching { TileService.requestListeningState(applicationContext, ComponentName(applicationContext, NyNetTileService::class.java)) }
+        NyNetWidgetUpdater.updateAll(applicationContext)
         stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
     }
 

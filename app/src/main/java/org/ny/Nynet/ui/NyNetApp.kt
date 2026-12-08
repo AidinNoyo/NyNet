@@ -1,5 +1,7 @@
 package org.ny.Nynet.ui
 
+import androidx.compose.runtime.LaunchedEffect
+import org.ny.Nynet.widget.NyNetWidgetUpdater
 import android.widget.Toast
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
@@ -37,6 +39,11 @@ fun NyNetApp(repository: NyNetRepository, onRequestStartVpn: () -> Unit, onStopV
     val configs by repository.configs.collectAsState()
     val subscriptions by repository.subscriptions.collectAsState()
     val selectedId by repository.selectedConfigId.collectAsState()
+    val widgetSyncContext = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(configs.map { "${it.id}:${it.name}:${it.pingMs}" }, selectedId) {
+        NyNetWidgetUpdater.updateAll(widgetSyncContext)
+    }
+
     val collapsedSubIds by repository.collapsedSubIds.collectAsState()
     val routingMode by repository.routingMode.collectAsState()
     val dnsServer by repository.dnsServer.collectAsState()
