@@ -8,11 +8,20 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.ny.Nynet.model.*
 
-class NyNetRepository(context: Context) {
+class NyNetRepository private constructor(context: Context) {
+    companion object {
+        @Volatile private var instance: NyNetRepository? = null
+        operator fun invoke(context: Context): NyNetRepository =
+            instance ?: synchronized(this) {
+                instance ?: NyNetRepository(context.applicationContext).also { instance = it }
+            }
+    }
+
     private val prefs = context.getSharedPreferences("nynet_store", Context.MODE_PRIVATE)
     private val _configs = MutableStateFlow<List<ServerConfig>>(emptyList()); val configs: StateFlow<List<ServerConfig>> = _configs.asStateFlow()
     private val _subscriptions = MutableStateFlow<List<SubscriptionGroup>>(emptyList()); val subscriptions: StateFlow<List<SubscriptionGroup>> = _subscriptions.asStateFlow()
     private val _selectedConfigId = MutableStateFlow<String?>(null); val selectedConfigId: StateFlow<String?> = _selectedConfigId.asStateFlow()
+    private val _collapsedSubIds = MutableStateFlow<Set<String>>(emptySet()); val collapsedSubIds: StateFlow<Set<String>> = _collapsedSubIds.asStateFlow()
     private val _routingMode = MutableStateFlow(RoutingMode.BYPASS_LAN_AND_IR); val routingMode: StateFlow<RoutingMode> = _routingMode.asStateFlow()
     private val _dnsServer = MutableStateFlow("1.1.1.1"); val dnsServer: StateFlow<String> = _dnsServer.asStateFlow()
     private val _appRoutingMode = MutableStateFlow(AppRoutingMode.ALL_APPS); val appRoutingMode: StateFlow<AppRoutingMode> = _appRoutingMode.asStateFlow()
@@ -23,10 +32,27 @@ class NyNetRepository(context: Context) {
     private val _enableFragment = MutableStateFlow(false); val enableFragment: StateFlow<Boolean> = _enableFragment.asStateFlow()
     private val _enableMux = MutableStateFlow(false); val enableMux: StateFlow<Boolean> = _enableMux.asStateFlow()
     private val _allowInsecure = MutableStateFlow(false); val allowInsecure: StateFlow<Boolean> = _allowInsecure.asStateFlow()
+    private val _dynamicIslandEnabled = MutableStateFlow(true); val dynamicIslandEnabled: StateFlow<Boolean> = _dynamicIslandEnabled.asStateFlow()
 
     init { load() }
 
-    fun selectConfig(id: String) { _selectedConfigId.value = id; prefs.edit().putString("selected_id", id).apply() }
+    fun selectConfig(id: String) {
+        _selectedConfigId.value = id
+        prefs.edit().putString("selected_id", id).commit()
+    }
+
+    fun toggleSubExpanded(subId: String) {
+        val next = _collapsedSubIds.value.toMutableSet().apply { if (!add(subId)) remove(subId) }
+        _collapsedSubIds.value = next
+        prefs.edit().putStringSet("collapsed_subs", next).apply()
+    }
+
+    fun setAllSubsExpanded(expand: Boolean) {
+        val next = if (expand) emptySet() else _subscriptions.value.map { it.id }.toSet()
+        _collapsedSubIds.value = next
+        prefs.edit().putStringSet("collapsed_subs", next).apply()
+    }
+
     fun setRoutingMode(m: RoutingMode) { _routingMode.value = m; prefs.edit().putString("routing_mode", m.name).apply() }
     fun setDnsServer(d: String) { _dnsServer.value = d.trim().ifBlank { "1.1.1.1" }; prefs.edit().putString("dns_server", _dnsServer.value).apply() }
     fun setAppRoutingMode(m: AppRoutingMode) { _appRoutingMode.value = m; prefs.edit().putString("app_routing_mode", m.name).apply() }
@@ -44,25 +70,64 @@ class NyNetRepository(context: Context) {
     fun setEnableFragment(v: Boolean) { _enableFragment.value = v; prefs.edit().putBoolean("enable_fragment", v).apply() }
     fun setEnableMux(v: Boolean) { _enableMux.value = v; prefs.edit().putBoolean("enable_mux", v).apply() }
     fun setAllowInsecure(v: Boolean) { _allowInsecure.value = v; prefs.edit().putBoolean("allow_insecure", v).apply() }
+    fun setDynamicIslandEnabled(v: Boolean) { _dynamicIslandEnabled.value = v; prefs.edit().putBoolean("dynamic_island_enabled", v).apply() }
+    fun isDynamicIslandEnabled(): Boolean = prefs.getBoolean("dynamic_island_enabled", true)
 
     fun addConfigs(newConfigs: List<ServerConfig>) {
         if (newConfigs.isEmpty()) return
         val updated = _configs.value + newConfigs
         _configs.value = updated
-        if (_selectedConfigId.value == null) selectConfig(updated.first().id)
+        if (_selectedConfigId.value == null || updated.none { it.id == _selectedConfigId.value }) {
+            selectConfig(updated.first().id)
+        }
         saveConfigs(updated)
     }
 
     fun upsertSubscription(group: SubscriptionGroup, newConfigs: List<ServerConfig>) {
-        val oldTraffic = _configs.value.filter { it.subscriptionId == group.id }.associate { it.rawUri to (it.uploadBytes to it.downloadBytes) }
-        val merged = newConfigs.map { c -> oldTraffic[c.rawUri]?.let { c.copy(uploadBytes = it.first, downloadBytes = it.second) } ?: c }
-        val updatedSubs = _subscriptions.value.filterNot { it.id == group.id } + group
+        val existingInGroup = _configs.value.filter { it.subscriptionId == group.id }
+        val byUri = existingInGroup.associateBy { it.rawUri }
+        val byKey = existingInGroup.associateBy { "${it.protocol.name}|${it.address}|${it.port}|${it.name}" }
+        val merged = newConfigs.map { c ->
+            val old = byUri[c.rawUri] ?: byKey["${c.protocol.name}|${c.address}|${c.port}|${c.name}"]
+            if (old != null) c.copy(id = old.id, pingMs = old.pingMs, uploadBytes = old.uploadBytes, downloadBytes = old.downloadBytes) else c
+        }
+        val oldIdx = _subscriptions.value.indexOfFirst { it.id == group.id }
+        val updatedSubs = _subscriptions.value.toMutableList().apply {
+            if (oldIdx >= 0) set(oldIdx, group) else add(group)
+        }
         val updatedConfigs = _configs.value.filterNot { it.subscriptionId == group.id } + merged
-        _subscriptions.value = updatedSubs; _configs.value = updatedConfigs
+        _subscriptions.value = updatedSubs
+        _configs.value = updatedConfigs
         if (_selectedConfigId.value == null || updatedConfigs.none { it.id == _selectedConfigId.value }) {
             updatedConfigs.firstOrNull()?.let { selectConfig(it.id) }
         }
-        saveSubscriptions(updatedSubs); saveConfigs(updatedConfigs)
+        saveSubscriptions(updatedSubs)
+        saveConfigs(updatedConfigs)
+    }
+
+    fun moveSubscription(fromIndex: Int, toIndex: Int) {
+        val list = _subscriptions.value.toMutableList()
+        if (fromIndex !in list.indices || toIndex !in list.indices || fromIndex == toIndex) return
+        val item = list.removeAt(fromIndex)
+        list.add(toIndex, item)
+        _subscriptions.value = list
+        saveSubscriptions(list)
+    }
+
+    fun renameSubscription(subId: String, newName: String, newUrl: String? = null) {
+        val cleanName = newName.trim()
+        if (cleanName.isBlank()) return
+        val updated = _subscriptions.value.map { s ->
+            if (s.id == subId) s.copy(name = cleanName, url = newUrl?.trim()?.ifBlank { s.url } ?: s.url) else s
+        }
+        _subscriptions.value = updated
+        saveSubscriptions(updated)
+    }
+
+    fun updateConfig(updatedConfig: ServerConfig) {
+        val updated = _configs.value.map { c -> if (c.id == updatedConfig.id) updatedConfig else c }
+        _configs.value = updated
+        saveConfigs(updated)
     }
 
     fun updatePings(pingMap: Map<String, Int>) {
@@ -73,6 +138,15 @@ class NyNetRepository(context: Context) {
     fun sortByPing() {
         val sorted = _configs.value.sortedWith(compareBy { val p = it.pingMs; if (p == null || p < 0) Int.MAX_VALUE else p })
         _configs.value = sorted; saveConfigs(sorted)
+    }
+
+    fun selectNextConfig(): ServerConfig? {
+        val list = _configs.value
+        if (list.isEmpty()) return null
+        val cur = list.indexOfFirst { it.id == _selectedConfigId.value }
+        val next = list[(cur + 1) % list.size]
+        selectConfig(next.id)
+        return next
     }
 
     fun selectFastestConfig(): ServerConfig? {
@@ -95,7 +169,11 @@ class NyNetRepository(context: Context) {
     fun deleteConfig(id: String) {
         val updated = _configs.value.filterNot { it.id == id }
         _configs.value = updated
-        if (_selectedConfigId.value == id) { _selectedConfigId.value = updated.firstOrNull()?.id; prefs.edit().putString("selected_id", _selectedConfigId.value).apply() }
+        if (_selectedConfigId.value == id) {
+            val nextId = updated.firstOrNull()?.id
+            _selectedConfigId.value = nextId
+            prefs.edit().putString("selected_id", nextId).commit()
+        }
         saveConfigs(updated)
     }
 
@@ -104,7 +182,9 @@ class NyNetRepository(context: Context) {
         val updatedConfigs = _configs.value.filterNot { it.subscriptionId == subId }
         _subscriptions.value = updatedSubs; _configs.value = updatedConfigs
         if (updatedConfigs.none { it.id == _selectedConfigId.value }) {
-            _selectedConfigId.value = updatedConfigs.firstOrNull()?.id; prefs.edit().putString("selected_id", _selectedConfigId.value).apply()
+            val nextId = updatedConfigs.firstOrNull()?.id
+            _selectedConfigId.value = nextId
+            prefs.edit().putString("selected_id", nextId).commit()
         }
         saveSubscriptions(updatedSubs); saveConfigs(updatedConfigs)
     }
@@ -112,17 +192,19 @@ class NyNetRepository(context: Context) {
     fun getSelectedConfig(): ServerConfig? = _configs.value.firstOrNull { it.id == _selectedConfigId.value } ?: _configs.value.firstOrNull()
 
     private fun load() {
-        _selectedConfigId.value = prefs.getString("selected_id", null)
         _dnsServer.value = prefs.getString("dns_server", "1.1.1.1") ?: "1.1.1.1"
         _routingMode.value = runCatching { RoutingMode.valueOf(prefs.getString("routing_mode", RoutingMode.BYPASS_LAN_AND_IR.name)!!) }.getOrDefault(RoutingMode.BYPASS_LAN_AND_IR)
         _appRoutingMode.value = runCatching { AppRoutingMode.valueOf(prefs.getString("app_routing_mode", AppRoutingMode.ALL_APPS.name)!!) }.getOrDefault(AppRoutingMode.ALL_APPS)
         _selectedAppPackages.value = prefs.getStringSet("selected_apps", emptySet())?.toSet() ?: emptySet()
+        _collapsedSubIds.value = prefs.getStringSet("collapsed_subs", emptySet())?.toSet() ?: emptySet()
         _lanShareEnabled.value = prefs.getBoolean("lan_share_enabled", false)
         _httpProxyPort.value = prefs.getInt("http_proxy_port", 10809)
         _socksProxyPort.value = prefs.getInt("socks_proxy_port", 10808)
         _enableFragment.value = prefs.getBoolean("enable_fragment", false)
         _enableMux.value = prefs.getBoolean("enable_mux", false)
         _allowInsecure.value = prefs.getBoolean("allow_insecure", false)
+        _dynamicIslandEnabled.value = prefs.getBoolean("dynamic_island_enabled", true)
+
         val subsArr = JSONArray(prefs.getString("subs_json", "[]") ?: "[]")
         _subscriptions.value = (0 until subsArr.length()).map { i ->
             val o = subsArr.getJSONObject(i)
@@ -145,6 +227,8 @@ class NyNetRepository(context: Context) {
                 uploadBytes = o.optLong("uploadBytes", 0L), downloadBytes = o.optLong("downloadBytes", 0L)
             )
         }
+        val savedId = prefs.getString("selected_id", null)
+        _selectedConfigId.value = if (savedId != null && _configs.value.any { it.id == savedId }) savedId else _configs.value.firstOrNull()?.id
     }
 
     private fun saveConfigs(list: List<ServerConfig>) {
@@ -157,7 +241,7 @@ class NyNetRepository(context: Context) {
                 .put("method", c.method).put("alterId", c.alterId).put("rawUri", c.rawUri).put("subscriptionId", c.subscriptionId)
                 .put("pingMs", c.pingMs).put("uploadBytes", c.uploadBytes).put("downloadBytes", c.downloadBytes))
         }
-        prefs.edit().putString("configs_json", arr.toString()).apply()
+        prefs.edit().putString("configs_json", arr.toString()).commit()
     }
 
     private fun saveSubscriptions(list: List<SubscriptionGroup>) {
@@ -166,6 +250,6 @@ class NyNetRepository(context: Context) {
             arr.put(JSONObject().put("id", s.id).put("name", s.name).put("url", s.url).put("uploadBytes", s.uploadBytes)
                 .put("downloadBytes", s.downloadBytes).put("totalBytes", s.totalBytes).put("expireTimestampSec", s.expireTimestampSec).put("lastUpdatedMs", s.lastUpdatedMs))
         }
-        prefs.edit().putString("subs_json", arr.toString()).apply()
+        prefs.edit().putString("subs_json", arr.toString()).commit()
     }
 }

@@ -5,6 +5,7 @@ import org.json.JSONObject
 import org.ny.Nynet.model.ProtocolType
 import org.ny.Nynet.model.ServerConfig
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
 object ConfigParser {
@@ -168,6 +169,46 @@ object ConfigParser {
 
     private fun decodeUrl(v: String?): String =
         if (v.isNullOrBlank()) "" else runCatching { URLDecoder.decode(v, StandardCharsets.UTF_8.name()) }.getOrDefault(v)
+
+    fun toUri(c: ServerConfig): String = when (c.protocol) {
+        ProtocolType.VLESS, ProtocolType.TROJAN -> {
+            val scheme = if (c.protocol == ProtocolType.VLESS) "vless" else "trojan"
+            val q = mutableListOf<String>()
+            q += "type=${enc(if (c.network == "xhttp") "xhttp" else c.network)}"
+            if (c.protocol == ProtocolType.VLESS) q += "encryption=${enc(c.encryption.ifBlank { "none" })}"
+            q += "security=${enc(c.security.ifBlank { "none" })}"
+            if (c.sni.isNotBlank()) q += "sni=${enc(c.sni)}"
+            if (c.host.isNotBlank()) q += "host=${enc(c.host)}"
+            if (c.path.isNotBlank()) q += "path=${enc(c.path)}"
+            if (c.flow.isNotBlank()) q += "flow=${enc(c.flow)}"
+            if (c.publicKey.isNotBlank()) q += "pbk=${enc(c.publicKey)}"
+            if (c.shortId.isNotBlank()) q += "sid=${enc(c.shortId)}"
+            if (c.fingerprint.isNotBlank()) q += "fp=${enc(c.fingerprint)}"
+            if (c.alpn.isNotBlank()) q += "alpn=${enc(c.alpn)}"
+            if (c.serviceName.isNotBlank()) q += "serviceName=${enc(c.serviceName)}"
+            if (c.network == "xhttp" && c.xhttpMode.isNotBlank()) q += "mode=${enc(c.xhttpMode)}"
+            if (c.xhttpExtra.isNotBlank()) q += "extra=${enc(c.xhttpExtra)}"
+            if (c.spiderX.isNotBlank()) q += "spx=${enc(c.spiderX)}"
+            if (c.headerType.isNotBlank() && c.headerType != "none") q += "headerType=${enc(c.headerType)}"
+            if (c.allowInsecure) q += "allowInsecure=1"
+            "$scheme://${enc(c.uuidOrPassword)}@${c.address}:${c.port}?${q.joinToString("&")}#${enc(c.name)}"
+        }
+        ProtocolType.VMESS -> {
+            val j = JSONObject()
+                .put("v", "2").put("ps", c.name).put("add", c.address).put("port", c.port)
+                .put("id", c.uuidOrPassword).put("aid", c.alterId).put("net", c.network)
+                .put("type", if (c.network == "xhttp") c.xhttpMode else c.headerType)
+                .put("host", c.host).put("path", c.path).put("tls", c.security)
+                .put("sni", c.sni).put("fp", c.fingerprint).put("alpn", c.alpn)
+            "vmess://" + Base64.encodeToString(j.toString().toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP)
+        }
+        ProtocolType.SHADOWSOCKS -> {
+            val auth = Base64.encodeToString("${c.method}:${c.uuidOrPassword}".toByteArray(StandardCharsets.UTF_8), Base64.NO_WRAP or Base64.URL_SAFE or Base64.NO_PADDING)
+            "ss://$auth@${c.address}:${c.port}#${enc(c.name)}"
+        }
+    }
+
+    private fun enc(v: String): String = URLEncoder.encode(v, StandardCharsets.UTF_8.name()).replace("+", "%20")
 
     fun decodeBase64Safe(input: String): String? {
         val cleaned = input.trim().replace('-', '+').replace('_', '/')
