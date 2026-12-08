@@ -1,20 +1,15 @@
 package org.ny.Nynet.ui
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -24,7 +19,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -37,13 +34,39 @@ import org.ny.Nynet.model.SubscriptionGroup
 import org.ny.Nynet.model.formatBytes
 import org.ny.Nynet.ui.theme.*
 
+private sealed interface ListRow {
+    val key: String
+    data class Group(val sub: SubscriptionGroup, val visible: List<ServerConfig>, val total: Int, val expanded: Boolean) : ListRow {
+        override val key: String get() = "g_${sub.id}"
+    }
+    data class Child(val cfg: ServerConfig, val isLast: Boolean) : ListRow {
+        override val key: String get() = "c_${cfg.id}"
+    }
+    data class SingleHeader(val count: Int) : ListRow {
+        override val key: String get() = "single_hdr"
+    }
+    data class Single(val cfg: ServerConfig) : ListRow {
+        override val key: String get() = "s_${cfg.id}"
+    }
+}
+
+private class ConfigActions(
+    val onSelect: (ServerConfig) -> Unit, val onPing: (ServerConfig) -> Unit, val onEdit: (ServerConfig) -> Unit,
+    val onShare: (ServerConfig) -> Unit, val onCopy: (ServerConfig) -> Unit, val onPreview: (ServerConfig) -> Unit,
+    val onDelete: (ServerConfig) -> Unit
+)
+
 @Composable
 fun ConfigsTab(
     configs: List<ServerConfig>,
     subscriptions: List<SubscriptionGroup>,
     selectedId: String?,
+    collapsedSubIds: Set<String>,
     pingingIds: Set<String>,
     refreshingSubIds: Set<String>,
+    listState: LazyListState,
+    revealSelected: Boolean,
+    onRevealConsumed: () -> Unit,
     onSelect: (ServerConfig) -> Unit,
     onPingSingle: (ServerConfig) -> Unit,
     onPingGroup: (List<ServerConfig>) -> Unit,
@@ -51,6 +74,14 @@ fun ConfigsTab(
     onSortByPing: () -> Unit,
     onSelectFastest: () -> Unit,
     onRefreshSub: (SubscriptionGroup) -> Unit,
+    onToggleSub: (String) -> Unit,
+    onSetAllExpanded: (Boolean) -> Unit,
+    onEditSub: (SubscriptionGroup) -> Unit,
+    onShareSubLink: (SubscriptionGroup) -> Unit,
+    onShareSubAll: (SubscriptionGroup) -> Unit,
+    onArrangeGroups: () -> Unit,
+    onEditConfig: (ServerConfig) -> Unit,
+    onShareConfig: (ServerConfig) -> Unit,
     onCopyConfig: (ServerConfig) -> Unit,
     onPreviewJson: (ServerConfig) -> Unit,
     onRequestDeleteConfig: (ServerConfig) -> Unit,
@@ -59,34 +90,84 @@ fun ConfigsTab(
 ) {
     val haptic = LocalHapticFeedback.current
     var query by remember { mutableStateOf("") }
-    val expandedMap = remember { mutableStateMapOf<String, Boolean>() }
-
-    val filtered = remember(configs, query) {
-        if (query.isBlank()) configs
-        else configs.filter {
-            it.name.contains(query, true) || it.address.contains(query, true) || it.protocol.label.contains(query, true)
-        }
-    }
-    val subIds = remember(subscriptions) { subscriptions.map { it.id }.toSet() }
-    val standalone = remember(filtered, subIds) { filtered.filter { it.subscriptionId == null || !subIds.contains(it.subscriptionId) } }
+    var toolbarMenu by remember { mutableStateOf(false) }
+    var pendingScrollId by remember { mutableStateOf<String?>(null) }
     val isAnyPinging = pingingIds.isNotEmpty()
 
+    val rows = remember(configs, subscriptions, collapsedSubIds, query) {
+        val q = query.trim()
+        val searching = q.isNotEmpty()
+        fun matches(c: ServerConfig) = c.name.contains(q, true) || c.address.contains(q, true) || c.protocol.label.contains(q, true)
+        val bySub = configs.groupBy { it.subscriptionId }
+        val subIds = subscriptions.mapTo(HashSet()) { it.id }
+        buildList<ListRow> {
+            subscriptions.forEach { sub ->
+                val all = bySub[sub.id].orEmpty()
+                val nameHit = searching && sub.name.contains(q, true)
+                val visible = if (!searching || nameHit) all else all.filter { matches(it) }
+                if (searching && visible.isEmpty() && !nameHit) return@forEach
+                val expanded = searching || sub.id !in collapsedSubIds
+                add(ListRow.Group(sub, visible, all.size, expanded))
+                if (expanded) visible.forEachIndexed { i, c -> add(ListRow.Child(c, i == visible.lastIndex)) }
+            }
+            val standalone = configs.filter { c ->
+                val sid = c.subscriptionId
+                (sid == null || sid !in subIds) && (!searching || matches(c))
+            }
+            if (standalone.isNotEmpty()) {
+                add(ListRow.SingleHeader(standalone.size))
+                standalone.forEach { add(ListRow.Single(it)) }
+            }
+        }
+    }
+
+    // Bring the selected config into view (and expand its group) the first time the tab is opened.
+    LaunchedEffect(revealSelected, selectedId) {
+        if (!revealSelected) return@LaunchedEffect
+        val cfg = configs.firstOrNull { it.id == selectedId } ?: return@LaunchedEffect
+        onRevealConsumed()
+        val sid = cfg.subscriptionId
+        if (sid != null && sid in collapsedSubIds && subscriptions.any { it.id == sid }) onToggleSub(sid)
+        pendingScrollId = cfg.id
+    }
+    LaunchedEffect(pendingScrollId, rows) {
+        val id = pendingScrollId ?: return@LaunchedEffect
+        val idx = rows.indexOfFirst { (it is ListRow.Child && it.cfg.id == id) || (it is ListRow.Single && it.cfg.id == id) }
+        if (idx >= 0) { listState.scrollToItem((idx - 1).coerceAtLeast(0)); pendingScrollId = null }
+    }
+
+    val cardActions = ConfigActions(
+        onSelect = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onSelect(it) },
+        onPing = onPingSingle, onEdit = onEditConfig, onShare = onShareConfig, onCopy = onCopyConfig,
+        onPreview = onPreviewJson, onDelete = onRequestDeleteConfig
+    )
+
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 10.dp)) {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("Configs (${configs.size})", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Column {
+                Text("Configs", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                Text("${configs.size} servers • ${subscriptions.size} groups", fontSize = 12.sp, color = TextSecondary)
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onSelectFastest() }, enabled = configs.isNotEmpty()) {
                     Icon(Icons.Rounded.FlashOn, "Fastest", tint = EmeraldPrimary)
                 }
                 IconButton(onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onPingAll() }, enabled = configs.isNotEmpty()) {
-                    if (isAnyPinging) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = CyanAccent)
-                    } else {
-                        Icon(Icons.Rounded.Speed, "Ping All", tint = TextPrimary)
-                    }
+                    if (isAnyPinging) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = CyanAccent)
+                    else Icon(Icons.Rounded.Speed, "Ping All", tint = TextPrimary)
                 }
-                IconButton(onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onSortByPing() }, enabled = configs.isNotEmpty()) {
-                    Icon(Icons.Rounded.SwapVert, "Sort", tint = TextPrimary)
+                Box {
+                    IconButton(onClick = { toolbarMenu = true }) { Icon(Icons.Rounded.MoreVert, "More", tint = TextPrimary) }
+                    DropdownMenu(expanded = toolbarMenu, onDismissRequest = { toolbarMenu = false }) {
+                        DropdownMenuItem(text = { Text("Sort by ping") }, leadingIcon = { Icon(Icons.Rounded.SwapVert, null) }, enabled = configs.isNotEmpty(),
+                            onClick = { toolbarMenu = false; onSortByPing() })
+                        DropdownMenuItem(text = { Text("Arrange groups") }, leadingIcon = { Icon(Icons.Rounded.DragHandle, null) }, enabled = subscriptions.size > 1,
+                            onClick = { toolbarMenu = false; onArrangeGroups() })
+                        DropdownMenuItem(text = { Text("Expand all") }, leadingIcon = { Icon(Icons.Rounded.UnfoldMore, null) }, enabled = subscriptions.isNotEmpty(),
+                            onClick = { toolbarMenu = false; onSetAllExpanded(true) })
+                        DropdownMenuItem(text = { Text("Collapse all") }, leadingIcon = { Icon(Icons.Rounded.UnfoldLess, null) }, enabled = subscriptions.isNotEmpty(),
+                            onClick = { toolbarMenu = false; onSetAllExpanded(false) })
+                    }
                 }
             }
         }
@@ -94,70 +175,53 @@ fun ConfigsTab(
         if (configs.isNotEmpty()) {
             OutlinedTextField(
                 value = query, onValueChange = { query = it },
-                placeholder = { Text("Search server, host, protocol...") },
+                placeholder = { Text("Search server, host, protocol…") },
                 leadingIcon = { Icon(Icons.Rounded.Search, null) },
-                trailingIcon = {
-                    if (query.isNotEmpty()) {
-                        IconButton(onClick = { query = "" }) { Icon(Icons.Rounded.Close, "Clear") }
-                    }
-                },
-                singleLine = true, shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
+                trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Rounded.Close, "Clear") } },
+                singleLine = true, shape = RoundedCornerShape(16.dp),
+                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = EmeraldPrimary, unfocusedBorderColor = BorderSubtle, cursorColor = EmeraldPrimary),
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 10.dp)
             )
         }
 
-        if (configs.isEmpty() && subscriptions.isEmpty()) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        when {
+            configs.isEmpty() && subscriptions.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Rounded.Public, null, tint = TextSecondary, modifier = Modifier.size(48.dp))
+                    Icon(Icons.Rounded.Public, null, tint = TextSecondary, modifier = Modifier.size(52.dp))
                     Spacer(Modifier.height(10.dp))
-                    Text("No configs imported", color = TextPrimary, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.height(12.dp))
-                    Button(onClick = onOpenImport, colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary, contentColor = Color(0xFF032118))) { Text("Import Now") }
+                    Text("No configs yet", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                    Text("Import a subscription or paste server links", color = TextSecondary, fontSize = 12.sp)
+                    Spacer(Modifier.height(14.dp))
+                    Button(onClick = onOpenImport, shape = RoundedCornerShape(14.dp), colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary, contentColor = Color(0xFF032118))) {
+                        Icon(Icons.Rounded.Add, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Add configs", fontWeight = FontWeight.Bold)
+                    }
                 }
             }
-        } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp), contentPadding = PaddingValues(bottom = 86.dp)) {
-                items(subscriptions, key = { "sub_box_${it.id}" }) { sub ->
-                    val subConfigs = filtered.filter { it.subscriptionId == sub.id }
-                    val isExpanded = expandedMap[sub.id] ?: true
-                    SubscriptionBoxCard(
-                        sub = sub,
-                        configs = subConfigs,
-                        selectedId = selectedId,
-                        pingingIds = pingingIds,
-                        isRefreshing = refreshingSubIds.contains(sub.id),
-                        expanded = isExpanded,
-                        onToggleExpand = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            expandedMap[sub.id] = !isExpanded
-                        },
-                        onPingGroup = { onPingGroup(subConfigs) },
-                        onRefresh = { onRefreshSub(sub) },
-                        onDeleteSub = { onRequestDeleteSub(sub) },
-                        onSelectConfig = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onSelect(it) },
-                        onPingConfig = onPingSingle,
-                        onCopyConfig = onCopyConfig,
-                        onPreviewConfig = onPreviewJson,
-                        onDeleteConfig = onRequestDeleteConfig
-                    )
-                }
-
-                if (standalone.isNotEmpty()) {
-                    item(key = "standalone_hdr") {
-                        Text("Single Configs (${standalone.size})", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 4.dp, start = 4.dp))
-                    }
-                    items(standalone, key = { it.id }) { cfg ->
-                        ConfigItemCard(
-                            cfg = cfg,
-                            isSelected = cfg.id == selectedId,
-                            isPinging = pingingIds.contains(cfg.id),
-                            onSelect = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onSelect(cfg) },
-                            onPing = { onPingSingle(cfg) },
-                            onCopy = { onCopyConfig(cfg) },
-                            onPreview = { onPreviewJson(cfg) },
-                            onDelete = { onRequestDeleteConfig(cfg) }
+            rows.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("No results for “${query.trim()}”", color = TextSecondary, fontSize = 13.sp)
+            }
+            else -> LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 96.dp)) {
+                items(rows, key = { it.key }, contentType = { it::class }) { row ->
+                    val m = Modifier.animateItem()
+                    when (row) {
+                        is ListRow.Group -> GroupHeader(
+                            row = row, isRefreshing = refreshingSubIds.contains(row.sub.id),
+                            isPinging = row.visible.any { it.id in pingingIds }, modifier = m,
+                            onToggle = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onToggleSub(row.sub.id) },
+                            onPing = { onPingGroup(row.visible) }, onRefresh = { onRefreshSub(row.sub) },
+                            onEdit = { onEditSub(row.sub) }, onShareLink = { onShareSubLink(row.sub) },
+                            onShareAll = { onShareSubAll(row.sub) }, onDelete = { onRequestDeleteSub(row.sub) }
                         )
+                        is ListRow.Child -> ChildRow(row.isLast, m) {
+                            ConfigCard(row.cfg, row.cfg.id == selectedId, pingingIds.contains(row.cfg.id), cardActions)
+                        }
+                        is ListRow.SingleHeader -> Text(
+                            "Single configs (${row.count})", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                            modifier = m.padding(top = 8.dp, start = 4.dp, bottom = 8.dp)
+                        )
+                        is ListRow.Single -> Box(m.padding(bottom = 8.dp)) {
+                            ConfigCard(row.cfg, row.cfg.id == selectedId, pingingIds.contains(row.cfg.id), cardActions)
+                        }
                     }
                 }
             }
@@ -165,94 +229,78 @@ fun ConfigsTab(
     }
 }
 
+private fun relativeTime(ms: Long): String {
+    if (ms <= 0L) return ""
+    val s = ((System.currentTimeMillis() - ms) / 1000L).coerceAtLeast(0L)
+    return when {
+        s < 60 -> "just now"
+        s < 3600 -> "${s / 60}m ago"
+        s < 86_400 -> "${s / 3600}h ago"
+        else -> "${s / 86_400}d ago"
+    }
+}
+
 @Composable
-private fun SubscriptionBoxCard(
-    sub: SubscriptionGroup,
-    configs: List<ServerConfig>,
-    selectedId: String?,
-    pingingIds: Set<String>,
-    isRefreshing: Boolean,
-    expanded: Boolean,
-    onToggleExpand: () -> Unit,
-    onPingGroup: () -> Unit,
-    onRefresh: () -> Unit,
-    onDeleteSub: () -> Unit,
-    onSelectConfig: (ServerConfig) -> Unit,
-    onPingConfig: (ServerConfig) -> Unit,
-    onCopyConfig: (ServerConfig) -> Unit,
-    onPreviewConfig: (ServerConfig) -> Unit,
-    onDeleteConfig: (ServerConfig) -> Unit
+private fun GroupHeader(
+    row: ListRow.Group, isRefreshing: Boolean, isPinging: Boolean, modifier: Modifier,
+    onToggle: () -> Unit, onPing: () -> Unit, onRefresh: () -> Unit, onEdit: () -> Unit,
+    onShareLink: () -> Unit, onShareAll: () -> Unit, onDelete: () -> Unit
 ) {
+    val sub = row.sub
     val used = sub.uploadBytes + sub.downloadBytes
     val ratio by animateFloatAsState(
-        targetValue = if (sub.totalBytes > 0L) (used.toFloat() / sub.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f,
-        animationSpec = tween(500),
-        label = "sub_progress"
+        if (sub.totalBytes > 0L) (used.toFloat() / sub.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f, tween(500), label = "sub_progress"
     )
-    val daysLeft = if (sub.expireTimestampSec > 0L) ((sub.expireTimestampSec * 1000L - System.currentTimeMillis()) / 86_400_000L).coerceAtLeast(0L) else null
-    val chevronRot by animateFloatAsState(targetValue = if (expanded) 180f else 0f, animationSpec = spring(stiffness = Spring.StiffnessMediumLow), label = "chev")
-    val isGroupPinging = configs.any { pingingIds.contains(it.id) }
+    val chevron by animateFloatAsState(if (row.expanded) 180f else 0f, spring(stiffness = Spring.StiffnessMediumLow), label = "chev")
+    val daysLeft = if (sub.expireTimestampSec > 0L) (sub.expireTimestampSec * 1000L - System.currentTimeMillis()) / 86_400_000L else null
+    var menu by remember { mutableStateOf(false) }
 
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .animateContentSize(animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = SurfaceElevated),
-        border = BorderStroke(1.dp, CyanAccent.copy(0.42f))
-    ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.fillMaxWidth().clickable { onToggleExpand() }.padding(14.dp)) {
-                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.ExpandMore, null, tint = CyanAccent, modifier = Modifier.rotate(chevronRot))
-                    Spacer(Modifier.width(6.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("${sub.name} (${configs.size})", color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (daysLeft != null) Text("${daysLeft}d remaining", color = TextSecondary, fontSize = 11.sp)
+    val parts = buildList {
+        add(if (row.visible.size != row.total) "${row.visible.size}/${row.total} servers" else "${row.total} servers")
+        if (daysLeft != null) add(if (daysLeft < 0) "expired" else "${daysLeft}d left")
+        relativeTime(sub.lastUpdatedMs).takeIf { it.isNotEmpty() }?.let { add("updated $it") }
+    }
+    val warn = daysLeft != null && daysLeft <= 3
+
+    Box(modifier.padding(top = 4.dp, bottom = 8.dp)) {
+        Card(
+            Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = SurfaceElevated),
+            border = BorderStroke(1.dp, CyanAccent.copy(0.38f))
+        ) {
+            Column(Modifier.clickable { onToggle() }.padding(horizontal = 10.dp, vertical = 10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.ExpandMore, null, tint = CyanAccent, modifier = Modifier.padding(start = 2.dp).rotate(chevron))
+                    Spacer(Modifier.width(8.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(sub.name, color = TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(parts.joinToString(" • "), color = if (warn) AmberWarn else TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    IconButton(onClick = onPingGroup, enabled = configs.isNotEmpty(), modifier = Modifier.size(32.dp)) {
-                        if (isGroupPinging) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = EmeraldPrimary)
-                        } else {
-                            Icon(Icons.Rounded.Speed, "Ping Group", tint = EmeraldPrimary, modifier = Modifier.size(18.dp))
+                    IconButton(onClick = onPing, enabled = row.visible.isNotEmpty(), modifier = Modifier.size(34.dp)) {
+                        if (isPinging) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = EmeraldPrimary)
+                        else Icon(Icons.Rounded.Speed, "Ping group", tint = EmeraldPrimary, modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = onRefresh, enabled = !isRefreshing && sub.url.isNotBlank(), modifier = Modifier.size(34.dp)) {
+                        if (isRefreshing) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = CyanAccent)
+                        else Icon(Icons.Rounded.Refresh, "Refresh", tint = CyanAccent, modifier = Modifier.size(18.dp))
+                    }
+                    Box {
+                        IconButton(onClick = { menu = true }, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.Rounded.MoreVert, "More", tint = TextSecondary, modifier = Modifier.size(18.dp))
                         }
-                    }
-                    IconButton(onClick = onRefresh, enabled = !isRefreshing, modifier = Modifier.size(32.dp)) {
-                        if (isRefreshing) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = CyanAccent)
-                        } else {
-                            Icon(Icons.Rounded.Refresh, "Refresh", tint = CyanAccent, modifier = Modifier.size(18.dp))
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            DropdownMenuItem(text = { Text("Edit group") }, leadingIcon = { Icon(Icons.Rounded.Edit, null) }, onClick = { menu = false; onEdit() })
+                            if (sub.url.isNotBlank()) DropdownMenuItem(text = { Text("Share subscription link") }, leadingIcon = { Icon(Icons.Rounded.Link, null) }, onClick = { menu = false; onShareLink() })
+                            DropdownMenuItem(text = { Text("Share all servers") }, leadingIcon = { Icon(Icons.Rounded.Share, null) }, enabled = row.total > 0, onClick = { menu = false; onShareAll() })
+                            DropdownMenuItem(text = { Text("Delete group", color = RoseError) }, leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = RoseError) }, onClick = { menu = false; onDelete() })
                         }
-                    }
-                    IconButton(onClick = onDeleteSub, modifier = Modifier.size(32.dp)) {
-                        Icon(Icons.Rounded.DeleteOutline, "Delete", tint = RoseError, modifier = Modifier.size(18.dp))
                     }
                 }
                 if (sub.totalBytes > 0L) {
                     Spacer(Modifier.height(8.dp))
-                    LinearProgressIndicator(progress = { ratio }, modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)), color = CyanAccent, trackColor = BgObsidian)
+                    LinearProgressIndicator(progress = { ratio }, modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)), color = if (ratio > 0.9f) AmberWarn else CyanAccent, trackColor = BgObsidian)
                     Spacer(Modifier.height(4.dp))
                     Text("${formatBytes(used)} / ${formatBytes(sub.totalBytes)}", color = TextSecondary, fontSize = 11.sp)
-                }
-            }
-            AnimatedVisibility(
-                visible = expanded && configs.isNotEmpty(),
-                enter = fadeIn(tween(200)) + expandVertically(spring(dampingRatio = 0.85f)),
-                exit = fadeOut(tween(150)) + shrinkVertically()
-            ) {
-                Column(modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 10.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    configs.forEach { cfg ->
-                        ConfigItemCard(
-                            cfg = cfg,
-                            isSelected = cfg.id == selectedId,
-                            isPinging = pingingIds.contains(cfg.id),
-                            onSelect = { onSelectConfig(cfg) },
-                            onPing = { onPingConfig(cfg) },
-                            onCopy = { onCopyConfig(cfg) },
-                            onPreview = { onPreviewConfig(cfg) },
-                            onDelete = { onDeleteConfig(cfg) }
-                        )
-                    }
                 }
             }
         }
@@ -260,22 +308,41 @@ private fun SubscriptionBoxCard(
 }
 
 @Composable
-private fun ConfigItemCard(
-    cfg: ServerConfig, isSelected: Boolean, isPinging: Boolean, onSelect: () -> Unit, onPing: () -> Unit,
-    onCopy: () -> Unit, onPreview: () -> Unit, onDelete: () -> Unit
-) {
-    var menuOpen by remember { mutableStateOf(false) }
-    val borderColor by animateColorAsState(if (isSelected) EmeraldPrimary else BorderSubtle, tween(250), label = "cfg_border")
-    val bgColor by animateColorAsState(if (isSelected) Color(0xFF1E293B) else SurfaceCard, tween(250), label = "cfg_bg")
+private fun ChildRow(isLast: Boolean, modifier: Modifier, content: @Composable () -> Unit) {
+    val line = CyanAccent.copy(alpha = 0.3f)
+    Box(
+        modifier.fillMaxWidth().drawBehind {
+            val x = 12.dp.toPx(); val stroke = 2.dp.toPx()
+            val mid = (size.height - 8.dp.toPx()) / 2f
+            drawLine(line, Offset(x, 0f), Offset(x, if (isLast) mid else size.height), strokeWidth = stroke)
+            drawLine(line, Offset(x, mid), Offset(x + 12.dp.toPx(), mid), strokeWidth = stroke)
+        }.padding(start = 28.dp, bottom = 8.dp)
+    ) { content() }
+}
+
+@Composable
+private fun ConfigCard(cfg: ServerConfig, isSelected: Boolean, isPinging: Boolean, a: ConfigActions) {
+    var menu by remember { mutableStateOf(false) }
+    val border by animateColorAsState(if (isSelected) EmeraldPrimary else BorderSubtle, tween(250), label = "cfg_border")
+    val bg by animateColorAsState(if (isSelected) Color(0xFF1E293B) else SurfaceCard, tween(250), label = "cfg_bg")
+    val subtitle = buildString {
+        append("${cfg.address}:${cfg.port} • ${cfg.network.uppercase()}")
+        if (cfg.security != "none" && cfg.security.isNotBlank()) append(" • ${cfg.security.uppercase()}")
+        if (cfg.totalUsedBytes > 0L) append(" • ${formatBytes(cfg.totalUsedBytes)}")
+    }
 
     Card(
-        modifier = Modifier.fillMaxWidth().clickable { onSelect() },
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = bgColor),
-        border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, borderColor)
+        modifier = Modifier.fillMaxWidth().clickable { a.onSelect(cfg) },
+        shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = bg),
+        border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, border)
     ) {
-        Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(modifier = Modifier.weight(1f)) {
+        Row(Modifier.fillMaxWidth().padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked, null,
+                tint = if (isSelected) EmeraldPrimary else BorderSubtle, modifier = Modifier.size(20.dp)
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Surface(shape = RoundedCornerShape(6.dp), color = EmeraldPrimary.copy(0.15f)) {
                         Text(cfg.protocol.label, color = EmeraldPrimary, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
@@ -283,17 +350,19 @@ private fun ConfigItemCard(
                     Spacer(Modifier.width(8.dp))
                     Text(cfg.name, color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                Spacer(Modifier.height(5.dp))
-                Text("${cfg.address}:${cfg.port} • ${cfg.network.uppercase()} • ${formatBytes(cfg.totalUsedBytes)}", color = TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(4.dp))
+                Text(subtitle, color = TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Spacer(Modifier.width(6.dp))
-            PingBadge(pingMs = cfg.pingMs, isPinging = isPinging, onClick = onPing)
+            PingBadge(pingMs = cfg.pingMs, isPinging = isPinging, onClick = { a.onPing(cfg) })
             Box {
-                IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(30.dp)) { Icon(Icons.Rounded.MoreVert, null, tint = TextSecondary, modifier = Modifier.size(18.dp)) }
-                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    DropdownMenuItem(text = { Text("Copy URI") }, onClick = { menuOpen = false; onCopy() })
-                    DropdownMenuItem(text = { Text("View Xray JSON") }, onClick = { menuOpen = false; onPreview() })
-                    DropdownMenuItem(text = { Text("Delete", color = RoseError) }, onClick = { menuOpen = false; onDelete() })
+                IconButton(onClick = { menu = true }, modifier = Modifier.size(34.dp)) { Icon(Icons.Rounded.MoreVert, null, tint = TextSecondary, modifier = Modifier.size(18.dp)) }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text("Edit") }, leadingIcon = { Icon(Icons.Rounded.Edit, null) }, onClick = { menu = false; a.onEdit(cfg) })
+                    DropdownMenuItem(text = { Text("Share") }, leadingIcon = { Icon(Icons.Rounded.Share, null) }, onClick = { menu = false; a.onShare(cfg) })
+                    DropdownMenuItem(text = { Text("Copy URI") }, leadingIcon = { Icon(Icons.Rounded.ContentCopy, null) }, onClick = { menu = false; a.onCopy(cfg) })
+                    DropdownMenuItem(text = { Text("View Xray JSON") }, leadingIcon = { Icon(Icons.Rounded.Code, null) }, onClick = { menu = false; a.onPreview(cfg) })
+                    DropdownMenuItem(text = { Text("Delete", color = RoseError) }, leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = RoseError) }, onClick = { menu = false; a.onDelete(cfg) })
                 }
             }
         }

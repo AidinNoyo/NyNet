@@ -10,45 +10,56 @@ import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import org.ny.Nynet.model.ConnectionState
-import org.ny.Nynet.model.formatBytes
 
 object HyperIslandHelper {
-    fun isXiaomiDevice(): Boolean {
+    private val xiaomi: Boolean by lazy {
         val m = Build.MANUFACTURER ?: ""
         val b = Build.BRAND ?: ""
-        return m.equals("Xiaomi", true) || b.equals("Xiaomi", true) || b.equals("Redmi", true) || b.equals("POCO", true)
+        m.equals("Xiaomi", true) || b.equals("Xiaomi", true) || b.equals("Redmi", true) || b.equals("POCO", true)
     }
 
+    fun isXiaomiDevice(): Boolean = xiaomi
+
+    // The focus-permission check is an IPC call; the notification is rebuilt every second, so cache it briefly.
+    @Volatile private var focusCheckedAt = 0L
+    @Volatile private var focusCached = false
+
     fun hasHyperFocusPermission(context: Context): Boolean {
-        if (!isXiaomiDevice()) return false
-        return try {
+        if (!xiaomi) return false
+        val now = SystemClock.elapsedRealtime()
+        if (focusCheckedAt != 0L && now - focusCheckedAt < 5_000L) return focusCached
+        focusCached = try {
             val bundle = context.contentResolver.call(
-                Uri.parse("content://miui.statusbar.notification.public"),
-                "canShowFocus",
-                null,
+                Uri.parse("content://miui.statusbar.notification.public"), "canShowFocus", null,
                 Bundle().apply { putString("package", context.packageName) }
             )
             bundle?.getBoolean("canShowFocus", false) ?: false
         } catch (_: Exception) { false }
+        focusCheckedAt = now
+        return focusCached
     }
 
-    fun isDynamicIslandSupported(context: Context): Boolean {
-        if (!isXiaomiDevice()) return false
-        val prop = try {
+    private val islandProp: Boolean by lazy {
+        if (!xiaomi) false else try {
             Class.forName("android.os.SystemProperties")
                 .getDeclaredMethod("getBoolean", String::class.java, Boolean::class.java)
                 .invoke(null, "persist.sys.feature.island", false) as? Boolean ?: false
         } catch (_: Exception) { false }
-        return prop || hasHyperFocusPermission(context)
+    }
+
+    fun isDynamicIslandSupported(context: Context): Boolean {
+        if (!xiaomi) return false
+        return islandProp || hasHyperFocusPermission(context)
     }
 
     fun canPostLiveUpdates(context: Context): Boolean {
-        if (isXiaomiDevice()) return hasHyperFocusPermission(context) || isDynamicIslandSupported(context)
+        if (xiaomi) return hasHyperFocusPermission(context) || isDynamicIslandSupported(context)
         if (Build.VERSION.SDK_INT >= 36) {
             return try {
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -63,17 +74,16 @@ object HyperIslandHelper {
         if (Build.VERSION.SDK_INT >= 36) {
             intents.add(Intent("android.settings.APP_NOTIFICATION_PROMOTION_SETTINGS").apply { putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName) })
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            intents.add(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
-                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                putExtra(Settings.EXTRA_CHANNEL_ID, NyNetVpnService.CHANNEL_ID)
-            })
-            intents.add(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply { putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName) })
-        }
+        intents.add(Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            putExtra(Settings.EXTRA_CHANNEL_ID, NyNetVpnService.CHANNEL_ID)
+        })
+        intents.add(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply { putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName) })
         for (i in intents) {
             try {
                 i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                if (i.resolveActivity(context.packageManager) != null) { context.startActivity(i); return }
+                context.startActivity(i)
+                return
             } catch (_: Exception) {}
         }
         Toast.makeText(context, "Open App Info -> Notifications", Toast.LENGTH_SHORT).show()
@@ -86,14 +96,18 @@ object HyperIslandHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-    private fun compactSpeed(bps: Long): String = when {
-        bps <= 0L -> "0 B/s"
+    fun compactSpeed(bps: Long): String = when {
+        bps <= 0L -> "0B/s"
         bps < 1024L -> "${bps}B/s"
         bps < 1024L * 1024L -> "${bps / 1024L}K/s"
         else -> String.format("%.1fM/s", bps / (1024.0 * 1024.0))
     }
 
-    private fun createVpnBadgeBitmap(connecting: Boolean): Bitmap {
+    // Bitmaps never change between ticks, so draw each one once instead of every second.
+    private val bitmapCache = HashMap<String, Bitmap>()
+    private fun cached(key: String, create: () -> Bitmap): Bitmap = synchronized(bitmapCache) { bitmapCache.getOrPut(key, create) }
+
+    private fun vpnBadgeBitmap(connecting: Boolean): Bitmap = cached("badge_$connecting") {
         val s = 128
         val bmp = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp); val cx = s / 2f; val cy = s / 2f
@@ -111,10 +125,10 @@ object HyperIslandHelper {
             lineTo(cx - 3f, s * 0.66f); lineTo(cx + 10f, cy - 3f); lineTo(cx, cy - 3f); close()
         }
         c.drawPath(bolt, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE })
-        return bmp
+        bmp
     }
 
-    private fun createVpnCardBitmap(connecting: Boolean): Bitmap {
+    private fun vpnCardBitmap(connecting: Boolean): Bitmap = cached("card_$connecting") {
         val s = 128
         val bmp = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp); val cx = s / 2f; val cy = s / 2f
@@ -127,10 +141,10 @@ object HyperIslandHelper {
         c.drawOval(RectF(cx - s * 0.12f, cy - s * 0.26f, cx + s * 0.12f, cy + s * 0.26f), gp)
         c.drawLine(cx - s * 0.25f, cy, cx + s * 0.25f, cy, gp)
         c.drawCircle(s * 0.77f, s * 0.25f, 11f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent })
-        return bmp
+        bmp
     }
 
-    private fun createSwitchBitmap(): Bitmap {
+    private fun switchBitmap(): Bitmap = cached("switch") {
         val s = 128
         val bmp = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp); val cx = s / 2f; val cy = s / 2f
@@ -138,10 +152,10 @@ object HyperIslandHelper {
         val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 6.5f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND; color = Color.WHITE }
         c.drawLine(s * 0.30f, s * 0.40f, s * 0.70f, s * 0.40f, p); c.drawLine(s * 0.59f, s * 0.30f, s * 0.70f, s * 0.40f, p); c.drawLine(s * 0.59f, s * 0.50f, s * 0.70f, s * 0.40f, p)
         c.drawLine(s * 0.70f, s * 0.62f, s * 0.30f, s * 0.62f, p); c.drawLine(s * 0.41f, s * 0.52f, s * 0.30f, s * 0.62f, p); c.drawLine(s * 0.41f, s * 0.72f, s * 0.30f, s * 0.62f, p)
-        return bmp
+        bmp
     }
 
-    private fun createPowerOffBitmap(): Bitmap {
+    private fun powerOffBitmap(): Bitmap = cached("power") {
         val s = 128
         val bmp = Bitmap.createBitmap(s, s, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp); val cx = s / 2f; val cy = s / 2f
@@ -149,15 +163,18 @@ object HyperIslandHelper {
         val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 8f; strokeCap = Paint.Cap.ROUND; color = Color.WHITE }
         c.drawArc(RectF(s * 0.31f, s * 0.32f, s * 0.69f, s * 0.70f), -52f, 284f, false, p)
         c.drawLine(cx, s * 0.25f, cx, cy, p)
-        return bmp
+        bmp
     }
 
     fun applyBuilderEnhancements(context: Context, builder: Notification.Builder, dynamicIslandEnabled: Boolean, shortText: String, statusLabel: String) {
-        if (!isXiaomiDevice() || !dynamicIslandEnabled) {
-            builder.addAction(Notification.Action.Builder(Icon.createWithBitmap(createSwitchBitmap()), "Switch", pendingAction(context, NyNetVpnService.ACTION_SWITCH_NEXT, 301)).build())
-            builder.addAction(Notification.Action.Builder(Icon.createWithBitmap(createPowerOffBitmap()), "Disconnect", pendingAction(context, NyNetVpnService.ACTION_STOP, 302)).build())
+        // On HyperOS the island carries its own buttons; everywhere else (or when the island is
+        // unavailable / disabled) fall back to normal notification actions so controls never vanish.
+        val hyperActive = xiaomi && dynamicIslandEnabled && canPostLiveUpdates(context)
+        if (!hyperActive) {
+            builder.addAction(Notification.Action.Builder(Icon.createWithBitmap(switchBitmap()), "Switch", pendingAction(context, NyNetVpnService.ACTION_SWITCH_NEXT, 301)).build())
+            builder.addAction(Notification.Action.Builder(Icon.createWithBitmap(powerOffBitmap()), "Disconnect", pendingAction(context, NyNetVpnService.ACTION_STOP, 302)).build())
         }
-        if (Build.VERSION.SDK_INT >= 36 && !isXiaomiDevice() && dynamicIslandEnabled) {
+        if (Build.VERSION.SDK_INT >= 36 && !xiaomi && dynamicIslandEnabled) {
             runCatching { builder.javaClass.getMethod("setShortCriticalText", String::class.java).invoke(builder, shortText.take(10)) }
             runCatching { builder.addExtras(Bundle().apply { putBoolean("android.requestPromotedOngoing", true) }) }
             runCatching { builder.setStyle(Notification.BigTextStyle().bigText(statusLabel)) }
@@ -179,28 +196,28 @@ object HyperIslandHelper {
         durationSec: Long,
         shouldFloat: Boolean = false
     ) {
-        if (!enabled || !isXiaomiDevice()) return
+        if (!enabled || !xiaomi) return
         try {
             val connecting = state == ConnectionState.CONNECTING
             val accent = if (connecting) "#F59E0B" else "#00E5A3"
             val picsBundle = Bundle().apply {
-                putParcelable("miui.focus.pic_vpn_badge", Icon.createWithBitmap(createVpnBadgeBitmap(connecting)))
-                putParcelable("miui.focus.pic_vpn_card", Icon.createWithBitmap(createVpnCardBitmap(connecting)))
+                putParcelable("miui.focus.pic_vpn_badge", Icon.createWithBitmap(vpnBadgeBitmap(connecting)))
+                putParcelable("miui.focus.pic_vpn_card", Icon.createWithBitmap(vpnCardBitmap(connecting)))
             }
             val actionsBundle = Bundle()
             val actionsArr = JSONArray()
 
-            actionsBundle.putParcelable("miui.focus.action_switch", Notification.Action.Builder(Icon.createWithBitmap(createSwitchBitmap()), "", pendingAction(context, NyNetVpnService.ACTION_SWITCH_NEXT, 301)).build())
+            actionsBundle.putParcelable("miui.focus.action_switch", Notification.Action.Builder(Icon.createWithBitmap(switchBitmap()), "", pendingAction(context, NyNetVpnService.ACTION_SWITCH_NEXT, 301)).build())
             actionsArr.put(JSONObject().put("type", 0).put("action", "miui.focus.action_switch").put("actionIntentType", 2).put("actionBgColor", "#1E293B"))
 
-            actionsBundle.putParcelable("miui.focus.action_disconnect", Notification.Action.Builder(Icon.createWithBitmap(createPowerOffBitmap()), "", pendingAction(context, NyNetVpnService.ACTION_STOP, 302)).build())
+            actionsBundle.putParcelable("miui.focus.action_disconnect", Notification.Action.Builder(Icon.createWithBitmap(powerOffBitmap()), "", pendingAction(context, NyNetVpnService.ACTION_STOP, 302)).build())
             actionsArr.put(JSONObject().put("type", 0).put("action", "miui.focus.action_disconnect").put("actionIntentType", 2).put("actionBgColor", "#E11D48"))
 
             val name = serverName.trim().ifBlank { "NyNet" }.take(18)
             val pingSuffix = if (pingMs != null && pingMs > 0) " • ${pingMs}ms" else ""
 
             val highlightInfo = JSONObject()
-                .put("title", if (connecting) "Connecting..." else "↓ ${formatBytes(downBps)}/s  •  ↑ ${formatBytes(upBps)}/s")
+                .put("title", if (connecting) "Connecting..." else "↓ ${compactSpeed(downBps)}  ↑ ${compactSpeed(upBps)}")
                 .put("content", if (connecting) name else "$name$pingSuffix")
                 .put("colorContent", "#00E5A3")
                 .put("colorContentDark", "#94A3B8")
