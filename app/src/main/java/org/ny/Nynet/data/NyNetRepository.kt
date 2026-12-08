@@ -35,6 +35,7 @@ class NyNetRepository private constructor(context: Context) {
     private val _enableMux = MutableStateFlow(false); val enableMux: StateFlow<Boolean> = _enableMux.asStateFlow()
     private val _allowInsecure = MutableStateFlow(false); val allowInsecure: StateFlow<Boolean> = _allowInsecure.asStateFlow()
     private val _dynamicIslandEnabled = MutableStateFlow(true); val dynamicIslandEnabled: StateFlow<Boolean> = _dynamicIslandEnabled.asStateFlow()
+    private val _widgetsEnabled = MutableStateFlow(true); val widgetsEnabled: StateFlow<Boolean> = _widgetsEnabled.asStateFlow()
 
     private val usageLock = Any()
     private val pendingUsage = HashMap<String, LongArray>()
@@ -87,6 +88,8 @@ class NyNetRepository private constructor(context: Context) {
     fun setAllowInsecure(v: Boolean) { _allowInsecure.value = v; prefs.edit().putBoolean("allow_insecure", v).apply() }
     fun setDynamicIslandEnabled(v: Boolean) { _dynamicIslandEnabled.value = v; prefs.edit().putBoolean("dynamic_island_enabled", v).apply() }
     fun isDynamicIslandEnabled(): Boolean = _dynamicIslandEnabled.value
+    fun setWidgetsEnabled(v: Boolean) { _widgetsEnabled.value = v; prefs.edit().putBoolean("widgets_enabled", v).apply() }
+    fun isWidgetsEnabled(): Boolean = _widgetsEnabled.value
 
     // ---------- configs ----------
     /** Adds standalone configs, skipping duplicates. Returns the number of configs actually added. */
@@ -257,6 +260,7 @@ class NyNetRepository private constructor(context: Context) {
         _enableMux.value = prefs.getBoolean("enable_mux", false)
         _allowInsecure.value = prefs.getBoolean("allow_insecure", false)
         _dynamicIslandEnabled.value = prefs.getBoolean("dynamic_island_enabled", true)
+        _widgetsEnabled.value = prefs.getBoolean("widgets_enabled", true)
 
         val subsArr = JSONArray(prefs.getString("subs_json", "[]") ?: "[]")
         _subscriptions.value = (0 until subsArr.length()).map { i ->

@@ -19,7 +19,38 @@ import org.ny.Nynet.model.formatBytes
 import org.ny.Nynet.model.formatDuration
 import org.ny.Nynet.service.NyNetVpnService
 
+data class WidgetOption(
+    val providerClass: Class<out AppWidgetProvider>,
+    val title: String,
+    val sizeLabel: String,
+    val description: String
+)
+
 object NyNetWidgetUpdater {
+
+    val widgetOptions: List<WidgetOption> = listOf(
+        WidgetOption(NyNetMiniWidgetProvider::class.java, "Quick Toggle", "1×1", "One-tap VPN power button with live status"),
+        WidgetOption(NyNetCompactWidgetProvider::class.java, "Compact", "2×1", "Toggle VPN and switch to next server"),
+        WidgetOption(NyNetBarWidgetProvider::class.java, "Control Bar", "4×1", "Toggle VPN, switch servers, and check status"),
+        WidgetOption(NyNetDashboardWidgetProvider::class.java, "Dashboard", "4×2", "Full VPN control, live speeds, and server switcher")
+    )
+
+    fun getWidgetCounts(context: Context): Map<Class<out AppWidgetProvider>, Int> {
+        val appCtx = context.applicationContext
+        val manager = AppWidgetManager.getInstance(appCtx) ?: return emptyMap()
+        return widgetOptions.associate { opt ->
+            opt.providerClass to manager.getAppWidgetIds(ComponentName(appCtx, opt.providerClass)).size
+        }
+    }
+
+    fun requestPinWidget(context: Context, providerClass: Class<out AppWidgetProvider>): Boolean {
+        val appCtx = context.applicationContext
+        val manager = AppWidgetManager.getInstance(appCtx) ?: return false
+        if (!manager.isRequestPinAppWidgetSupported) return false
+        return runCatching {
+            manager.requestPinAppWidget(ComponentName(appCtx, providerClass), null, null)
+        }.getOrDefault(false)
+    }
 
     private val COLOR_ON_EMERALD = Color.parseColor("#032118")
     private val COLOR_TEXT_PRIMARY = Color.parseColor("#F1F5F9")
@@ -33,7 +64,7 @@ object NyNetWidgetUpdater {
     private val lastStateById = mutableMapOf<Int, ConnectionState>()
 
     @Synchronized
-    fun updateAll(context: Context) {
+    fun updateAll(context: Context, forceFull: Boolean = false) {
         val appCtx = context.applicationContext
         val manager = AppWidgetManager.getInstance(appCtx) ?: return
         val providers: List<Class<out AppWidgetProvider>> = listOf(
@@ -45,7 +76,7 @@ object NyNetWidgetUpdater {
         for (cls in providers) {
             val ids = manager.getAppWidgetIds(ComponentName(appCtx, cls))
             if (ids.isNotEmpty()) {
-                updateWidgetsInternal(appCtx, manager, ids, cls, forceFull = false)
+                updateWidgetsInternal(appCtx, manager, ids, cls, forceFull = forceFull)
             }
         }
     }
@@ -58,6 +89,7 @@ object NyNetWidgetUpdater {
         if (stats.state != ConnectionState.CONNECTED) return
 
         val repo = NyNetRepository(appCtx)
+        if (!repo.isWidgetsEnabled()) return
         val cfg = repo.getSelectedConfig()
 
         val barIds = manager.getAppWidgetIds(ComponentName(appCtx, NyNetBarWidgetProvider::class.java))
@@ -93,15 +125,16 @@ object NyNetWidgetUpdater {
         forceFull: Boolean
     ) {
         if (ids.isEmpty()) return
-        val stats = NyNetVpnService.stats.value
         val repo = NyNetRepository(appCtx)
-        val cfg = repo.getSelectedConfig()
+        val enabled = repo.isWidgetsEnabled()
+        val stats = if (enabled) NyNetVpnService.stats.value else VpnRuntimeStats(state = ConnectionState.DISCONNECTED)
+        val cfg = if (enabled) repo.getSelectedConfig() else null
 
         val fullIds = ids.filter { forceFull || !initializedIds.contains(it) }.toIntArray()
         val partialIds = ids.filter { !forceFull && initializedIds.contains(it) }.toIntArray()
 
         if (fullIds.isNotEmpty()) {
-            buildRemoteViews(appCtx, providerClass, stats, cfg, includeState = true)?.let { rv ->
+            buildRemoteViews(appCtx, providerClass, stats, cfg, includeState = true, enabled = enabled)?.let { rv ->
                 manager.updateAppWidget(fullIds, rv)
             }
             for (id in fullIds) {
@@ -115,7 +148,7 @@ object NyNetWidgetUpdater {
             val sameStateIds = partialIds.filter { lastStateById[it] == stats.state }.toIntArray()
 
             if (stateChangedIds.isNotEmpty()) {
-                buildRemoteViews(appCtx, providerClass, stats, cfg, includeState = true)?.let { rv ->
+                buildRemoteViews(appCtx, providerClass, stats, cfg, includeState = true, enabled = enabled)?.let { rv ->
                     manager.partiallyUpdateAppWidget(stateChangedIds, rv)
                 }
                 for (id in stateChangedIds) {
@@ -124,7 +157,7 @@ object NyNetWidgetUpdater {
             }
 
             if (sameStateIds.isNotEmpty() && providerClass != NyNetMiniWidgetProvider::class.java) {
-                buildRemoteViews(appCtx, providerClass, stats, cfg, includeState = false)?.let { rv ->
+                buildRemoteViews(appCtx, providerClass, stats, cfg, includeState = false, enabled = enabled)?.let { rv ->
                     manager.partiallyUpdateAppWidget(sameStateIds, rv)
                 }
             }
@@ -136,26 +169,27 @@ object NyNetWidgetUpdater {
         providerClass: Class<out AppWidgetProvider>,
         stats: VpnRuntimeStats,
         cfg: ServerConfig?,
-        includeState: Boolean
+        includeState: Boolean,
+        enabled: Boolean
     ): RemoteViews? = when (providerClass) {
-        NyNetMiniWidgetProvider::class.java -> buildMini(context, stats, includeState)
-        NyNetCompactWidgetProvider::class.java -> buildCompact(context, stats, cfg, includeState)
-        NyNetBarWidgetProvider::class.java -> buildBar(context, stats, cfg, includeState)
-        NyNetDashboardWidgetProvider::class.java -> buildDashboard(context, stats, cfg, includeState)
+        NyNetMiniWidgetProvider::class.java -> buildMini(context, stats, includeState, enabled)
+        NyNetCompactWidgetProvider::class.java -> buildCompact(context, stats, cfg, includeState, enabled)
+        NyNetBarWidgetProvider::class.java -> buildBar(context, stats, cfg, includeState, enabled)
+        NyNetDashboardWidgetProvider::class.java -> buildDashboard(context, stats, cfg, includeState, enabled)
         else -> null
     }
 
-    private fun buildMini(context: Context, stats: VpnRuntimeStats, includeState: Boolean): RemoteViews {
+    private fun buildMini(context: Context, stats: VpnRuntimeStats, includeState: Boolean, enabled: Boolean): RemoteViews {
         val rv = RemoteViews(context.packageName, R.layout.widget_mini)
-        if (includeState) applyCommonState(rv, stats.state, hasBadgeBg = false, "OFF", "WAIT", "ON")
+        if (includeState) applyCommonState(rv, stats.state, hasBadgeBg = false, if (enabled) "OFF" else "PAUSED", "WAIT", "ON")
         rv.setOnClickPendingIntent(R.id.btn_toggle, actionIntent(context, NyNetWidgetActionReceiver.ACTION_TOGGLE_VPN, 4101))
         return rv
     }
 
-    private fun buildCompact(context: Context, stats: VpnRuntimeStats, cfg: ServerConfig?, includeState: Boolean): RemoteViews {
+    private fun buildCompact(context: Context, stats: VpnRuntimeStats, cfg: ServerConfig?, includeState: Boolean, enabled: Boolean): RemoteViews {
         val rv = RemoteViews(context.packageName, R.layout.widget_compact)
-        if (includeState) applyCommonState(rv, stats.state, hasBadgeBg = false, "Off", "Connecting", "Active")
-        rv.setTextViewText(R.id.txt_server_name, cfg?.name ?: "No Server")
+        if (includeState) applyCommonState(rv, stats.state, hasBadgeBg = false, if (enabled) "Off" else "Paused", "Connecting", "Active")
+        rv.setTextViewText(R.id.txt_server_name, if (!enabled) "Widgets Off" else cfg?.name ?: "No Server")
         val (pingText, pingColor) = formatPing(cfg?.pingMs)
         rv.setTextViewText(R.id.txt_ping, if (pingText.isNotEmpty()) "• $pingText" else "")
         rv.setTextColor(R.id.txt_ping, pingColor)
@@ -166,11 +200,11 @@ object NyNetWidgetUpdater {
         return rv
     }
 
-    private fun buildBar(context: Context, stats: VpnRuntimeStats, cfg: ServerConfig?, includeState: Boolean): RemoteViews {
+    private fun buildBar(context: Context, stats: VpnRuntimeStats, cfg: ServerConfig?, includeState: Boolean, enabled: Boolean): RemoteViews {
         val rv = RemoteViews(context.packageName, R.layout.widget_bar)
-        if (includeState) applyCommonState(rv, stats.state, hasBadgeBg = true, "OFF", "SYNC", "LIVE")
-        rv.setTextViewText(R.id.txt_server_name, cfg?.name ?: "No Server Selected")
-        rv.setTextViewText(R.id.txt_subline, buildBarSubline(stats, cfg))
+        if (includeState) applyCommonState(rv, stats.state, hasBadgeBg = true, if (enabled) "OFF" else "PAUSED", "SYNC", "LIVE")
+        rv.setTextViewText(R.id.txt_server_name, if (!enabled) "Widgets Paused" else cfg?.name ?: "No Server Selected")
+        rv.setTextViewText(R.id.txt_subline, if (!enabled) "Enable Home Screen Widgets in Settings" else buildBarSubline(stats, cfg))
 
         rv.setOnClickPendingIntent(R.id.btn_toggle, actionIntent(context, NyNetWidgetActionReceiver.ACTION_TOGGLE_VPN, 4301))
         rv.setOnClickPendingIntent(R.id.btn_prev_server, actionIntent(context, NyNetWidgetActionReceiver.ACTION_PREV_SERVER, 4302))
@@ -180,13 +214,13 @@ object NyNetWidgetUpdater {
         return rv
     }
 
-    private fun buildDashboard(context: Context, stats: VpnRuntimeStats, cfg: ServerConfig?, includeState: Boolean): RemoteViews {
+    private fun buildDashboard(context: Context, stats: VpnRuntimeStats, cfg: ServerConfig?, includeState: Boolean, enabled: Boolean): RemoteViews {
         val rv = RemoteViews(context.packageName, R.layout.widget_dashboard)
-        if (includeState) applyCommonState(rv, stats.state, hasBadgeBg = true, "DISCONNECTED", "CONNECTING", "CONNECTED")
-        bindDashboardTraffic(rv, stats)
+        if (includeState) applyCommonState(rv, stats.state, hasBadgeBg = true, if (enabled) "DISCONNECTED" else "PAUSED", "CONNECTING", "CONNECTED")
+        bindDashboardTraffic(rv, stats, enabled)
 
-        rv.setTextViewText(R.id.txt_server_name, cfg?.name ?: "No Server Selected")
-        val meta = cfg?.let { "${it.protocol.label} • ${it.address}:${it.port}" } ?: "Tap to open NyNet & add config"
+        rv.setTextViewText(R.id.txt_server_name, if (!enabled) "Widgets Paused" else cfg?.name ?: "No Server Selected")
+        val meta = if (!enabled) "Enable Home Screen Widgets in Settings" else cfg?.let { "${it.protocol.label} • ${it.address}:${it.port}" } ?: "Tap to open NyNet & add config"
         rv.setTextViewText(R.id.txt_server_meta, meta)
 
         val (pingText, pingColor) = formatPing(cfg?.pingMs)
@@ -202,14 +236,15 @@ object NyNetWidgetUpdater {
         return rv
     }
 
-    private fun bindDashboardTraffic(rv: RemoteViews, stats: VpnRuntimeStats) {
-        val connected = stats.state == ConnectionState.CONNECTED
+    private fun bindDashboardTraffic(rv: RemoteViews, stats: VpnRuntimeStats, enabled: Boolean = true) {
+        val connected = enabled && stats.state == ConnectionState.CONNECTED
         rv.setTextViewText(
             R.id.txt_duration,
-            when (stats.state) {
-                ConnectionState.CONNECTED -> formatDuration(stats.connectedDurationSec)
-                ConnectionState.CONNECTING -> "Starting..."
-                ConnectionState.DISCONNECTED -> "Xray Core"
+            when {
+                !enabled -> "Paused"
+                stats.state == ConnectionState.CONNECTED -> formatDuration(stats.connectedDurationSec)
+                stats.state == ConnectionState.CONNECTING -> "Starting..."
+                else -> "Xray Core"
             }
         )
         rv.setTextColor(R.id.txt_duration, if (connected) COLOR_EMERALD else COLOR_TEXT_SECONDARY)

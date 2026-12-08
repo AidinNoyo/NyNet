@@ -20,6 +20,11 @@ class NyNetWidgetActionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
         val appCtx = context.applicationContext
+        if (!NyNetRepository(appCtx).isWidgetsEnabled()) {
+            Toast.makeText(appCtx, "Enable Home Screen Widgets in NyNet Settings", Toast.LENGTH_SHORT).show()
+            openMainApp(appCtx, autoConnect = false)
+            return
+        }
         when (intent?.action) {
             ACTION_TOGGLE_VPN -> handleToggle(appCtx)
             ACTION_NEXT_SERVER -> handleSwitch(appCtx, next = true)

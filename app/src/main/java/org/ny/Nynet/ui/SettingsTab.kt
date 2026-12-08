@@ -1,5 +1,7 @@
 package org.ny.Nynet.ui
 
+import android.appwidget.AppWidgetProvider
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
@@ -20,11 +22,15 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import org.ny.Nynet.model.AppRoutingMode
 import org.ny.Nynet.model.RoutingMode
 import org.ny.Nynet.network.NetworkUtils
 import org.ny.Nynet.service.HyperIslandHelper
 import org.ny.Nynet.ui.theme.*
+import org.ny.Nynet.widget.NyNetWidgetUpdater
 
 @Composable
 internal fun SettingsTab(
@@ -41,6 +47,8 @@ internal fun SettingsTab(
     coreAvailable: Boolean,
     dynamicIsland: Boolean,
     onDynamicIslandChange: (Boolean) -> Unit,
+    widgetsEnabled: Boolean,
+    onWidgetsEnabledChange: (Boolean) -> Unit,
     onRoutingChange: (RoutingMode) -> Unit,
     onDnsSave: (String) -> Unit,
     onAppModeChange: (AppRoutingMode) -> Unit,
@@ -58,6 +66,19 @@ internal fun SettingsTab(
     var lanIps by remember { mutableStateOf(NetworkUtils.getLanEndpoints()) }
     val isXiaomi = remember { HyperIslandHelper.isXiaomiDevice() }
     val hyperReady = remember(dynamicIsland) { HyperIslandHelper.canPostLiveUpdates(context) }
+    var widgetCounts by remember { mutableStateOf(NyNetWidgetUpdater.getWidgetCounts(context)) }
+    var showWidgetSheet by remember { mutableStateOf(false) }
+    val totalActiveWidgets = widgetCounts.values.sum()
+    val lifecycleOwner = context as? LifecycleOwner
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                widgetCounts = NyNetWidgetUpdater.getWidgetCounts(context)
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+    }
 
     LazyColumn(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item { Text("Settings", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = TextPrimary) }
@@ -93,6 +114,53 @@ internal fun SettingsTab(
                     OutlinedButton(onClick = { HyperIslandHelper.openLiveNotificationSettings(context) }, modifier = Modifier.fillMaxWidth().padding(top = 10.dp)) {
                         Icon(Icons.Rounded.Tune, null, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(6.dp))
                         Text("HyperOS Focus Settings", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+        item {
+            val widgetStatusLabel = when {
+                !widgetsEnabled -> "Off"
+                totalActiveWidgets > 0 -> "$totalActiveWidgets Active"
+                else -> "Ready"
+            }
+            val widgetStatusColor = when {
+                !widgetsEnabled -> TextSecondary
+                totalActiveWidgets > 0 -> EmeraldPrimary
+                else -> CyanAccent
+            }
+            SettingsCard {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Home Screen Widgets", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Surface(shape = RoundedCornerShape(6.dp), color = widgetStatusColor.copy(0.15f)) {
+                                Text(widgetStatusLabel, color = widgetStatusColor, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
+                            }
+                        }
+                        Spacer(Modifier.height(2.dp))
+                        Text("Quick toggle, server switcher & live speeds on your home screen", color = TextSecondary, fontSize = 12.sp)
+                    }
+                    Switch(checked = widgetsEnabled, onCheckedChange = onWidgetsEnabledChange)
+                }
+                AnimatedVisibility(visible = widgetsEnabled) {
+                    Row(modifier = Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(
+                            onClick = { widgetCounts = NyNetWidgetUpdater.getWidgetCounts(context); showWidgetSheet = true },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Rounded.Widgets, null, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(6.dp))
+                            Text("Add Widget to Home", fontSize = 12.sp)
+                        }
+                        if (totalActiveWidgets > 0) {
+                            OutlinedButton(onClick = {
+                                NyNetWidgetUpdater.updateAll(context, forceFull = true)
+                                widgetCounts = NyNetWidgetUpdater.getWidgetCounts(context)
+                                Toast.makeText(context, "Widgets refreshed", Toast.LENGTH_SHORT).show()
+                            }) {
+                                Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))
+                            }
+                        }
                     }
                 }
             }
@@ -183,6 +251,19 @@ internal fun SettingsTab(
             }
         }
     }
+    if (showWidgetSheet) {
+        HomeWidgetsSheet(
+            widgetCounts = widgetCounts,
+            onPinWidget = { cls ->
+                val ok = NyNetWidgetUpdater.requestPinWidget(context, cls)
+                if (!ok) {
+                    Toast.makeText(context, "Long-press home screen → Widgets → NyNet", Toast.LENGTH_LONG).show()
+                }
+                showWidgetSheet = false
+            },
+            onDismiss = { showWidgetSheet = false }
+        )
+    }
 }
 
 @Composable
@@ -209,5 +290,91 @@ private fun SettingToggleRow(title: String, subtitle: String, checked: Boolean, 
             Text(subtitle, color = TextSecondary, fontSize = 11.sp)
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HomeWidgetsSheet(
+    widgetCounts: Map<Class<out AppWidgetProvider>, Int>,
+    onPinWidget: (Class<out AppWidgetProvider>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = SurfaceCard,
+        contentColor = TextPrimary
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Surface(shape = RoundedCornerShape(10.dp), color = EmeraldPrimary.copy(0.15f)) {
+                    Icon(Icons.Rounded.Widgets, null, tint = EmeraldPrimary, modifier = Modifier.padding(8.dp).size(20.dp))
+                }
+                Column {
+                    Text("Home Screen Widgets", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Text("Tap Add to pin any widget to your home screen", color = TextSecondary, fontSize = 12.sp)
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            NyNetWidgetUpdater.widgetOptions.forEach { opt ->
+                val count = widgetCounts[opt.providerClass] ?: 0
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = SurfaceElevated,
+                    border = BorderStroke(1.dp, if (count > 0) EmeraldPrimary.copy(0.45f) else BorderSubtle)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Surface(shape = RoundedCornerShape(8.dp), color = CyanAccent.copy(0.15f)) {
+                            Text(
+                                opt.sizeLabel,
+                                color = CyanAccent,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(opt.title, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                if (count > 0) {
+                                    Surface(shape = RoundedCornerShape(6.dp), color = EmeraldPrimary.copy(0.15f)) {
+                                        Text(
+                                            "$count on home",
+                                            color = EmeraldPrimary,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Text(opt.description, color = TextSecondary, fontSize = 11.sp)
+                        }
+                        Button(
+                            onClick = { onPinWidget(opt.providerClass) },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary, contentColor = Color(0xFF032118))
+                        ) {
+                            Text("Add", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
     }
 }

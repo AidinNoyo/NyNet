@@ -56,6 +56,7 @@ fun NyNetApp(repository: NyNetRepository, onRequestStartVpn: () -> Unit, onStopV
     val enableMux by repository.enableMux.collectAsState()
     val allowInsecure by repository.allowInsecure.collectAsState()
     val dynamicIsland by repository.dynamicIslandEnabled.collectAsState()
+    val widgetsEnabled by repository.widgetsEnabled.collectAsState()
     val vpnStats by NyNetVpnService.stats.collectAsState()
 
     // Survives tab switches, rotation and process death.
@@ -202,6 +203,8 @@ fun NyNetApp(repository: NyNetRepository, onRequestStartVpn: () -> Unit, onStopV
                     coreAvailable = remember { Libv2rayBridge(context).isCoreAvailable() },
                     dynamicIsland = dynamicIsland,
                     onDynamicIslandChange = { repository.setDynamicIslandEnabled(it); NyNetVpnService.refreshNotification(context) },
+                    widgetsEnabled = widgetsEnabled,
+                    onWidgetsEnabledChange = { repository.setWidgetsEnabled(it); NyNetWidgetUpdater.updateAll(context, forceFull = true) },
                     onRoutingChange = repository::setRoutingMode,
                     onDnsSave = { repository.setDnsServer(it); Toast.makeText(context, "DNS saved", Toast.LENGTH_SHORT).show() },
                     onAppModeChange = repository::setAppRoutingMode, onOpenAppPicker = { showAppPicker = true },
