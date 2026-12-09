@@ -37,9 +37,27 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import kotlinx.coroutines.launch
+import org.ny.Nynet.model.GroupDataSaverConfig
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.rotate
+import kotlin.math.roundToInt
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import kotlin.math.abs
+import org.ny.Nynet.model.GroupConnectMode
 import org.ny.Nynet.model.ProtocolType
 import org.ny.Nynet.model.ServerConfig
 import org.ny.Nynet.model.SubscriptionGroup
+import org.ny.Nynet.model.GroupSortBy
 import org.ny.Nynet.parser.ConfigParser
 import org.ny.Nynet.ui.theme.*
 
@@ -436,6 +454,758 @@ internal fun ReorderGroupsSheet(
                 colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary, contentColor = Color(0xFF032118)),
                 modifier = Modifier.fillMaxWidth().height(48.dp)
             ) { Text("Done", fontWeight = FontWeight.Bold) }
+        }
+    }
+}
+
+// ───────────────────────── group settings sheet ─────────────────────────
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun GroupSettingsSheet(
+    sub: SubscriptionGroup,
+    onDismiss: () -> Unit,
+    onPingAndConnectLowest: (
+        autoUpdateEnabled: Boolean,
+        autoUpdateIntervalHours: Int,
+        autoPingEnabled: Boolean,
+        autoPingIntervalMinutes: Int,
+        dataSaver: GroupDataSaverConfig
+    ) -> Unit,
+    onSave: (
+        autoUpdateEnabled: Boolean,
+        autoUpdateIntervalHours: Int,
+        connectMode: GroupConnectMode,
+        autoPingEnabled: Boolean,
+        autoPingIntervalMinutes: Int,
+        dataSaver: GroupDataSaverConfig,
+        autoSortEnabled: Boolean,
+        autoSortBy: GroupSortBy
+    ) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val hasUrl = sub.url.isNotBlank()
+
+    var autoUpdate by remember(sub.id) { mutableStateOf(sub.autoUpdateEnabled && hasUrl) }
+    var autoSortEnabled by remember(sub.id) { mutableStateOf(sub.autoSortEnabled) }
+    var autoSortBy by remember(sub.id) { mutableStateOf(sub.autoSortBy) }
+    var intervalHours by remember(sub.id) { mutableIntStateOf(sub.autoUpdateIntervalHours.coerceIn(1, 72)) }
+
+    var connectMode by remember(sub.id) { mutableStateOf(sub.connectMode) }
+    var autoPing by remember(sub.id) { mutableStateOf(sub.autoPingEnabled) }
+    var pingMinutes by remember(sub.id) { mutableIntStateOf(sub.autoPingIntervalMinutes.coerceIn(1, 60)) }
+
+    var saverEnabled by remember(sub.id) { mutableStateOf(sub.dataSaver.enabled) }
+    var autoIdle by remember(sub.id) { mutableStateOf(sub.dataSaver.autoDisconnectOnIdle) }
+    var idleMinutes by remember(sub.id) { mutableIntStateOf(sub.dataSaver.idleMinutes.coerceIn(3, 60)) }
+    var screenOff by remember(sub.id) { mutableStateOf(sub.dataSaver.disconnectOnScreenOff) }
+    var screenOffMinutes by remember(sub.id) { mutableIntStateOf(sub.dataSaver.screenOffMinutes.coerceIn(1, 30)) }
+    var blockAds by remember(sub.id) { mutableStateOf(sub.dataSaver.blockAdsAndTrackers) }
+    var blockQuic by remember(sub.id) { mutableStateOf(sub.dataSaver.blockQuicAndTorrent) }
+    var preferMux by remember(sub.id) { mutableStateOf(sub.dataSaver.preferMuxAndLowKeepAlive) }
+    var smartBypass by remember(sub.id) { mutableStateOf(sub.dataSaver.smartDirectBypass) }
+
+    var expandAutoUpdate by remember(sub.id) { mutableStateOf(false) }
+    var expandConnect by remember(sub.id) { mutableStateOf(false) }
+    var expandSaver by remember(sub.id) { mutableStateOf(false) }
+
+    val activeSaverCount = listOf(autoIdle, screenOff, blockAds, blockQuic, preferMux, smartBypass).count { it }
+    val saverSummary = if (!saverEnabled) {
+        "Tap to expand data saving rules"
+    } else buildList {
+        if (autoIdle) add("Idle ${idleMinutes}m")
+        if (screenOff) add("Screen ${screenOffMinutes}m")
+        if (blockAds) add("No Ads")
+        if (blockQuic) add("No QUIC")
+        if (preferMux) add("Mux")
+        if (smartBypass) add("Direct")
+    }.ifEmpty { listOf("No rules active") }.joinToString(" • ")
+
+    fun buildCurrentDataSaver() = GroupDataSaverConfig(
+        enabled = saverEnabled,
+        autoDisconnectOnIdle = autoIdle,
+        idleMinutes = idleMinutes,
+        disconnectOnScreenOff = screenOff,
+        screenOffMinutes = screenOffMinutes,
+        blockAdsAndTrackers = blockAds,
+        blockQuicAndTorrent = blockQuic,
+        preferMuxAndLowKeepAlive = preferMux,
+        smartDirectBypass = smartBypass
+    )
+
+    val connectBadge = when (connectMode) {
+        GroupConnectMode.LOWEST_DELAY -> if (autoPing) "Lowest • ${pingMinutes}m" else "Lowest delay"
+        GroupConnectMode.RANDOM -> "Random"
+        GroupConnectMode.LAST_USED -> "Last used"
+    }
+    val connectSummary = when (connectMode) {
+        GroupConnectMode.LOWEST_DELAY -> if (autoPing) "Check every ${pingMinutes}m • Picks lowest delay" else "Picks lowest delay on connect"
+        GroupConnectMode.RANDOM -> "Picks a random server when connecting"
+        GroupConnectMode.LAST_USED -> "Reconnects to last used server"
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = SurfaceCard,
+        contentColor = TextPrimary
+    ) {
+        Column(Modifier.fillMaxWidth().imePadding().navigationBarsPadding().animateContentSize()) {
+            Box(Modifier.padding(horizontal = 20.dp)) {
+                SheetHeader(Icons.Rounded.Tune, "Group settings", sub.name)
+            }
+            Spacer(Modifier.height(14.dp))
+            Column(
+                Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                CollapsibleSettingCard(
+                    title = "Auto-update",
+                    badgeText = if (autoUpdate) "Every ${intervalHours}h" else "Off",
+                    summary = when {
+                        !hasUrl -> "Group has no subscription URL"
+                        autoUpdate -> "Refresh every ${intervalHours}h • Tap to adjust"
+                        else -> "Scheduled refresh disabled • Tap to expand"
+                    },
+                    checked = autoUpdate,
+                    switchEnabled = hasUrl,
+                    onCheckedChange = { autoUpdate = it },
+                    accentColor = CyanAccent,
+                    expanded = expandAutoUpdate,
+                    onToggleExpand = { expandAutoUpdate = !expandAutoUpdate }
+                ) {
+                    NyNetTrackSlider(
+                        label = "Update interval",
+                        valueText = "${intervalHours}h",
+                        value = intervalHours,
+                        minValue = 1,
+                        maxValue = 72,
+                        snapPoints = listOf(1, 3, 6, 12, 24, 48, 72),
+                        unitSuffix = "h",
+                        enabled = autoUpdate && hasUrl,
+                        accentColor = CyanAccent,
+                        onValueChange = { intervalHours = it }
+                    )
+                }
+
+                CollapsibleSettingCard(
+                    title = "Connect & Auto-Ping",
+                    badgeText = connectBadge,
+                    summary = connectSummary,
+                    checked = connectMode != GroupConnectMode.LAST_USED || autoPing,
+                    onCheckedChange = { turnOn ->
+                        if (turnOn) {
+                            connectMode = GroupConnectMode.LOWEST_DELAY
+                            autoPing = true
+                        } else {
+                            connectMode = GroupConnectMode.LAST_USED
+                            autoPing = false
+                        }
+                    },
+                    accentColor = EmeraldPrimary,
+                    expanded = expandConnect,
+                    onToggleExpand = { expandConnect = !expandConnect }
+                ) {
+                    Text("Connect to", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(6.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GroupConnectMode.entries.forEach { mode ->
+                            val selected = connectMode == mode
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    connectMode = mode
+                                    if (mode != GroupConnectMode.LOWEST_DELAY) autoPing = false
+                                },
+                                label = { Text(mode.label, fontSize = 11.sp, maxLines = 1) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                    AnimatedVisibility(visible = connectMode == GroupConnectMode.LOWEST_DELAY) {
+                        Column(Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            HorizontalDivider(color = BorderSubtle.copy(0.45f))
+                            GroupSaverToggleRow(
+                                title = "Periodic auto-ping check",
+                                subtitle = "Re-check group delays automatically & switch if faster",
+                                checked = autoPing,
+                                enabled = true,
+                                onCheckedChange = { autoPing = it }
+                            )
+                            NyNetTrackSlider(
+                                label = "Check every",
+                                valueText = "${pingMinutes}m",
+                                value = pingMinutes,
+                                minValue = 1,
+                                maxValue = 60,
+                                snapPoints = listOf(1, 3, 5, 10, 15, 30, 60),
+                                unitSuffix = "m",
+                                enabled = autoPing,
+                                accentColor = EmeraldPrimary,
+                                onValueChange = { pingMinutes = it }
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    onPingAndConnectLowest(autoUpdate, intervalHours, autoPing, pingMinutes, buildCurrentDataSaver())
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Rounded.FlashOn, null, tint = EmeraldPrimary, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Ping & Connect Lowest Now", fontSize = 12.sp, color = TextPrimary)
+                            }
+                        }
+                    }
+                    AnimatedVisibility(visible = connectMode == GroupConnectMode.RANDOM) {
+                        Text(
+                            "Picks a random available server from this group each time you connect.",
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(top = 8.dp)
+                        )
+                    }
+                    AnimatedVisibility(visible = connectMode == GroupConnectMode.LAST_USED) {
+                        Text(
+                            "Keeps connecting to the last server you selected in this group.",
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(top = 8.dp)
+                        )
+                    }
+                }
+
+                CollapsibleSettingCard(
+                    title = "Config Data Saver",
+                    badgeText = if (saverEnabled) "$activeSaverCount rules" else "Off",
+                    summary = saverSummary,
+                    checked = saverEnabled,
+                    onCheckedChange = { saverEnabled = it },
+                    accentColor = EmeraldPrimary,
+                    expanded = expandSaver,
+                    onToggleExpand = { expandSaver = !expandSaver }
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GroupSaverToggleRow(
+                            title = "Disconnect when idle",
+                            subtitle = "Auto-stop VPN when no data flows",
+                            checked = autoIdle,
+                            enabled = saverEnabled,
+                            onCheckedChange = { autoIdle = it }
+                        )
+                        AnimatedVisibility(visible = autoIdle) {
+                            NyNetTrackSlider(
+                                label = "Idle timeout",
+                                valueText = "${idleMinutes}m",
+                                value = idleMinutes,
+                                minValue = 3,
+                                maxValue = 60,
+                                snapPoints = listOf(3, 5, 10, 20, 30, 60),
+                                unitSuffix = "m",
+                                enabled = saverEnabled && autoIdle,
+                                accentColor = EmeraldPrimary,
+                                onValueChange = { idleMinutes = it }
+                            )
+                        }
+                        HorizontalDivider(color = BorderSubtle.copy(0.4f))
+                        GroupSaverToggleRow(
+                            title = "Disconnect on screen off",
+                            subtitle = "Stop background drain after display locks",
+                            checked = screenOff,
+                            enabled = saverEnabled,
+                            onCheckedChange = { screenOff = it }
+                        )
+                        AnimatedVisibility(visible = screenOff) {
+                            NyNetTrackSlider(
+                                label = "Screen-off delay",
+                                valueText = "${screenOffMinutes}m",
+                                value = screenOffMinutes,
+                                minValue = 1,
+                                maxValue = 30,
+                                snapPoints = listOf(1, 2, 3, 5, 10, 15, 30),
+                                unitSuffix = "m",
+                                enabled = saverEnabled && screenOff,
+                                accentColor = EmeraldPrimary,
+                                onValueChange = { screenOffMinutes = it }
+                            )
+                        }
+                        HorizontalDivider(color = BorderSubtle.copy(0.4f))
+                        GroupSaverToggleRow(
+                            title = "Block ads & telemetry",
+                            subtitle = "Drop analytics, trackers & crash reports at Xray core",
+                            checked = blockAds,
+                            enabled = saverEnabled,
+                            onCheckedChange = { blockAds = it }
+                        )
+                        HorizontalDivider(color = BorderSubtle.copy(0.4f))
+                        GroupSaverToggleRow(
+                            title = "Block QUIC & BitTorrent",
+                            subtitle = "Drop UDP 443 keepalives & P2P traffic; use TCP fallback",
+                            checked = blockQuic,
+                            enabled = saverEnabled,
+                            onCheckedChange = { blockQuic = it }
+                        )
+                        HorizontalDivider(color = BorderSubtle.copy(0.4f))
+                        GroupSaverToggleRow(
+                            title = "Low-overhead Mux & fast idle close",
+                            subtitle = "Reuse TLS sessions & close stale sockets in 120s",
+                            checked = preferMux,
+                            enabled = saverEnabled,
+                            onCheckedChange = { preferMux = it }
+                        )
+                        HorizontalDivider(color = BorderSubtle.copy(0.4f))
+                        GroupSaverToggleRow(
+                            title = "Smart direct bypass",
+                            subtitle = "Route LAN, multicast, NTP (:123) & .ir domains direct",
+                            checked = smartBypass,
+                            enabled = saverEnabled,
+                            onCheckedChange = { smartBypass = it }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+            
+            AutoSortGroupCard(
+                subId = sub.id,
+                enabled = autoSortEnabled,
+                sortBy = autoSortBy,
+                onEnabledChange = { autoSortEnabled = it },
+                onSortByChange = { autoSortBy = it }
+            )
+            Spacer(Modifier.height(12.dp))
+            }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(onClick = onDismiss, shape = RoundedCornerShape(14.dp), modifier = Modifier.weight(1f).height(48.dp)) { Text("Cancel") }
+                Button(
+                    onClick = { onSave(autoUpdate, intervalHours, connectMode, autoPing, pingMinutes, buildCurrentDataSaver(), autoSortEnabled, autoSortBy) },
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldPrimary, contentColor = Color(0xFF032118)),
+                    modifier = Modifier.weight(1.4f).height(48.dp)
+                ) { Text("Save settings", fontWeight = FontWeight.Bold) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CollapsibleSettingCard(
+    title: String,
+    badgeText: String,
+    summary: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    switchEnabled: Boolean = true,
+    accentColor: Color = EmeraldPrimary,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val chevron by animateFloatAsState(if (expanded) 180f else 0f, spring(stiffness = Spring.StiffnessMediumLow), label = "card_chev")
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = BgObsidian,
+        border = BorderStroke(1.dp, if (checked) accentColor.copy(0.45f) else BorderSubtle)
+    ) {
+        Column(Modifier.animateContentSize()) {
+            Row(
+                Modifier.fillMaxWidth().clickable { onToggleExpand() }.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Rounded.ExpandMore,
+                    contentDescription = null,
+                    tint = if (checked) accentColor else TextSecondary,
+                    modifier = Modifier.size(20.dp).rotate(chevron)
+                )
+                Spacer(Modifier.width(8.dp))
+                Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(title, color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val badgeColor = if (checked) accentColor else TextSecondary
+                        Surface(shape = RoundedCornerShape(6.dp), color = badgeColor.copy(0.15f)) {
+                            Text(
+                                badgeText,
+                                color = badgeColor, fontSize = 10.sp, fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(summary, color = TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Switch(checked = checked, enabled = switchEnabled, onCheckedChange = onCheckedChange)
+            }
+            AnimatedVisibility(visible = expanded) {
+                Column(Modifier.padding(start = 14.dp, end = 14.dp, bottom = 14.dp)) {
+                    HorizontalDivider(color = BorderSubtle.copy(0.55f))
+                    Spacer(Modifier.height(10.dp))
+                    content()
+                }
+            }
+        }
+    }
+}
+
+private fun mapTrackXToValue(
+    xPx: Float,
+    widthPx: Float,
+    padPx: Float,
+    minValue: Int,
+    maxValue: Int,
+    snapPoints: List<Int>
+): Int {
+    val usable = (widthPx - padPx * 2f).coerceAtLeast(1f)
+    val frac = ((xPx - padPx) / usable).coerceIn(0f, 1f)
+    val span = (maxValue - minValue).coerceAtLeast(1).toFloat()
+    val sorted = snapPoints.distinct().sorted()
+    val minGap = if (sorted.size >= 2) {
+        sorted.zipWithNext { a, b -> (b - a) / span }.minOrNull() ?: 0.05f
+    } else 0.05f
+    val snapThreshold = minOf(0.042f, minGap * 0.44f).coerceAtLeast(0.012f)
+    var bestPt: Int? = null
+    var bestDist = Float.MAX_VALUE
+    for (pt in sorted) {
+        val sf = (pt - minValue) / span
+        val d = abs(frac - sf)
+        if (d <= snapThreshold && d < bestDist) {
+            bestDist = d
+            bestPt = pt
+        }
+    }
+    return (bestPt ?: (minValue + frac * span).roundToInt()).coerceIn(minValue, maxValue)
+}
+
+@Composable
+internal fun NyNetTrackSlider(
+    label: String,
+    valueText: String,
+    value: Int,
+    minValue: Int,
+    maxValue: Int,
+    snapPoints: List<Int>,
+    unitSuffix: String = "",
+    enabled: Boolean = true,
+    accentColor: Color = EmeraldPrimary,
+    onValueChange: (Int) -> Unit
+) {
+    val haptic = LocalHapticFeedback.current
+    val currentValue by rememberUpdatedState(value.coerceIn(minValue, maxValue))
+    val currentOnValueChange by rememberUpdatedState(onValueChange)
+    var isDragging by remember { mutableStateOf(false) }
+    val thumbRadiusDp by animateDpAsState(if (isDragging) 11.5.dp else 9.5.dp, label = "thumb_r")
+    val activeFill = if (enabled) accentColor else TextSecondary.copy(alpha = 0.45f)
+    val hollowStroke = BorderSubtle.copy(alpha = if (enabled) 0.95f else 0.45f)
+
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(label, color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Surface(shape = RoundedCornerShape(8.dp), color = activeFill.copy(alpha = 0.16f)) {
+                Text(
+                    valueText,
+                    color = if (enabled) accentColor else TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(38.dp)
+                .pointerInput(enabled, minValue, maxValue, snapPoints) {
+                    if (!enabled) return@pointerInput
+                    detectTapGestures { offset ->
+                        val next = mapTrackXToValue(offset.x, size.width.toFloat(), 14.dp.toPx(), minValue, maxValue, snapPoints)
+                        if (next != currentValue) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            currentOnValueChange(next)
+                        }
+                    }
+                }
+                .pointerInput(enabled, minValue, maxValue, snapPoints) {
+                    if (!enabled) return@pointerInput
+                    detectHorizontalDragGestures(
+                        onDragStart = { offset ->
+                            isDragging = true
+                            val next = mapTrackXToValue(offset.x, size.width.toFloat(), 14.dp.toPx(), minValue, maxValue, snapPoints)
+                            if (next != currentValue) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                currentOnValueChange(next)
+                            }
+                        },
+                        onDragEnd = { isDragging = false },
+                        onDragCancel = { isDragging = false },
+                        onHorizontalDrag = { change, _ ->
+                            change.consume()
+                            val next = mapTrackXToValue(change.position.x, size.width.toFloat(), 14.dp.toPx(), minValue, maxValue, snapPoints)
+                            if (next != currentValue) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                currentOnValueChange(next)
+                            }
+                        }
+                    )
+                }
+        ) {
+            val pad = 14.dp.toPx()
+            val startX = pad
+            val endX = (size.width - pad).coerceAtLeast(startX + 1f)
+            val usable = endX - startX
+            val cy = size.height / 2f
+            val trackH = 7.dp.toPx()
+            val trackTop = cy - trackH / 2f
+            val corner = CornerRadius(trackH / 2f, trackH / 2f)
+            val span = (maxValue - minValue).coerceAtLeast(1).toFloat()
+            val thumbFrac = ((currentValue - minValue) / span).coerceIn(0f, 1f)
+            val thumbX = startX + thumbFrac * usable
+
+            drawRoundRect(
+                color = Color(0xFF0A101D),
+                topLeft = Offset(startX, trackTop),
+                size = Size(usable, trackH),
+                cornerRadius = corner
+            )
+            drawRoundRect(
+                color = hollowStroke,
+                topLeft = Offset(startX, trackTop),
+                size = Size(usable, trackH),
+                cornerRadius = corner,
+                style = Stroke(width = 1.3.dp.toPx())
+            )
+
+            if (thumbX > startX) {
+                drawRoundRect(
+                    color = activeFill,
+                    topLeft = Offset(startX, trackTop),
+                    size = Size((thumbX - startX).coerceAtLeast(trackH), trackH),
+                    cornerRadius = corner
+                )
+            }
+
+            val dotR = 3.8.dp.toPx()
+            for (pt in snapPoints) {
+                val f = ((pt - minValue) / span).coerceIn(0f, 1f)
+                val dx = startX + f * usable
+                val passed = pt <= currentValue
+                if (passed) {
+                    drawCircle(color = Color(0xFF06251C), radius = dotR, center = Offset(dx, cy))
+                    drawCircle(color = Color.White.copy(alpha = 0.88f), radius = dotR * 0.55f, center = Offset(dx, cy))
+                } else {
+                    drawCircle(color = Color(0xFF0A101D), radius = dotR, center = Offset(dx, cy))
+                    drawCircle(
+                        color = activeFill.copy(alpha = 0.72f),
+                        radius = dotR,
+                        center = Offset(dx, cy),
+                        style = Stroke(width = 1.5.dp.toPx())
+                    )
+                }
+            }
+
+            val tr = thumbRadiusDp.toPx()
+            if (isDragging && enabled) {
+                drawCircle(color = accentColor.copy(alpha = 0.24f), radius = tr + 6.dp.toPx(), center = Offset(thumbX, cy))
+            }
+            drawCircle(color = activeFill, radius = tr, center = Offset(thumbX, cy))
+            drawCircle(
+                color = if (enabled) Color.White else SurfaceCard,
+                radius = tr * 0.44f,
+                center = Offset(thumbX, cy)
+            )
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            snapPoints.forEach { pt ->
+                val isCurrent = pt == currentValue
+                Text(
+                    "$pt$unitSuffix",
+                    color = when {
+                        !enabled -> TextSecondary.copy(alpha = 0.45f)
+                        isCurrent -> accentColor
+                        else -> TextSecondary
+                    },
+                    fontSize = 10.sp,
+                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                    modifier = Modifier
+                        .clickable(enabled = enabled) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            currentOnValueChange(pt.coerceIn(minValue, maxValue))
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GroupSaverToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(title, color = if (enabled) TextPrimary else TextSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Text(subtitle, color = TextSecondary, fontSize = 11.sp)
+        }
+        Switch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun AutoSortGroupCard(
+    subId: String,
+    enabled: Boolean,
+    sortBy: GroupSortBy,
+    onEnabledChange: (Boolean) -> Unit,
+    onSortByChange: (GroupSortBy) -> Unit
+) {
+    var expanded by remember(subId) { mutableStateOf(false) }
+    val chevron by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "auto_sort_chev"
+    )
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = SurfaceElevated,
+        border = BorderStroke(1.dp, if (enabled) EmeraldPrimary.copy(0.42f) else BorderSubtle),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.animateContentSize()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = (if (enabled) EmeraldPrimary else TextSecondary).copy(0.14f),
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Rounded.SwapVert,
+                            contentDescription = null,
+                            tint = if (enabled) EmeraldPrimary else TextSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("Auto Sort", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (enabled) "On • ${sortBy.label}" else "Off",
+                        color = if (enabled) EmeraldPrimary else TextSecondary,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Icon(
+                    Icons.Rounded.ExpandMore,
+                    contentDescription = null,
+                    tint = TextSecondary,
+                    modifier = Modifier.rotate(chevron)
+                )
+            }
+            AnimatedVisibility(visible = expanded) {
+                Column(Modifier.padding(start = 14.dp, end = 14.dp, bottom = 14.dp)) {
+                    HorizontalDivider(color = BorderSubtle.copy(0.6f))
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Auto sort", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                "Automatically keep this group's servers sorted",
+                                color = TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Switch(
+                            checked = enabled,
+                            onCheckedChange = onEnabledChange,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color(0xFF032118),
+                                checkedTrackColor = EmeraldPrimary
+                            )
+                        )
+                    }
+                    AnimatedVisibility(visible = enabled) {
+                        Column(Modifier.padding(top = 12.dp)) {
+                            Text("Sort by", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Spacer(Modifier.height(8.dp))
+                            val rows = listOf(
+                                listOf(GroupSortBy.NAME, GroupSortBy.LAST_USED),
+                                listOf(GroupSortBy.PING, GroupSortBy.ADDED_TIME)
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                rows.forEach { pair ->
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        pair.forEach { option ->
+                                            val selected = option == sortBy
+                                            val icon = when (option) {
+                                                GroupSortBy.NAME -> Icons.Rounded.SortByAlpha
+                                                GroupSortBy.LAST_USED -> Icons.Rounded.History
+                                                GroupSortBy.PING -> Icons.Rounded.Speed
+                                                GroupSortBy.ADDED_TIME -> Icons.Rounded.Schedule
+                                            }
+                                            Surface(
+                                                onClick = { onSortByChange(option) },
+                                                shape = RoundedCornerShape(12.dp),
+                                                color = if (selected) EmeraldPrimary.copy(0.16f) else SurfaceCard,
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (selected) EmeraldPrimary else BorderSubtle
+                                                ),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Row(
+                                                    Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.Center
+                                                ) {
+                                                    Icon(
+                                                        icon,
+                                                        contentDescription = null,
+                                                        tint = if (selected) EmeraldPrimary else TextSecondary,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Spacer(Modifier.width(6.dp))
+                                                    Text(
+                                                        option.label,
+                                                        color = if (selected) EmeraldPrimary else TextPrimary,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -29,8 +29,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import org.ny.Nynet.model.GroupConnectMode
 import org.ny.Nynet.model.ServerConfig
+import org.ny.Nynet.model.GroupSortBy
 import org.ny.Nynet.model.SubscriptionGroup
+import org.ny.Nynet.model.sortConfigsForGroup
 import org.ny.Nynet.model.formatBytes
 import org.ny.Nynet.ui.theme.*
 
@@ -77,6 +80,7 @@ fun ConfigsTab(
     onToggleSub: (String) -> Unit,
     onSetAllExpanded: (Boolean) -> Unit,
     onEditSub: (SubscriptionGroup) -> Unit,
+    onSubSettings: (SubscriptionGroup) -> Unit,
     onShareSubLink: (SubscriptionGroup) -> Unit,
     onShareSubAll: (SubscriptionGroup) -> Unit,
     onArrangeGroups: () -> Unit,
@@ -102,7 +106,8 @@ fun ConfigsTab(
         val subIds = subscriptions.mapTo(HashSet()) { it.id }
         buildList<ListRow> {
             subscriptions.forEach { sub ->
-                val all = bySub[sub.id].orEmpty()
+                val rawAll = bySub[sub.id].orEmpty()
+                val all = if (sub.autoSortEnabled) sortConfigsForGroup(rawAll, sub.autoSortBy) else rawAll
                 val nameHit = searching && sub.name.contains(q, true)
                 val visible = if (!searching || nameHit) all else all.filter { matches(it) }
                 if (searching && visible.isEmpty() && !nameHit) return@forEach
@@ -121,7 +126,6 @@ fun ConfigsTab(
         }
     }
 
-    // Bring the selected config into view (and expand its group) the first time the tab is opened.
     LaunchedEffect(revealSelected, selectedId) {
         if (!revealSelected) return@LaunchedEffect
         val cfg = configs.firstOrNull { it.id == selectedId } ?: return@LaunchedEffect
@@ -209,7 +213,7 @@ fun ConfigsTab(
                             isPinging = row.visible.any { it.id in pingingIds }, modifier = m,
                             onToggle = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onToggleSub(row.sub.id) },
                             onPing = { onPingGroup(row.visible) }, onRefresh = { onRefreshSub(row.sub) },
-                            onEdit = { onEditSub(row.sub) }, onShareLink = { onShareSubLink(row.sub) },
+                            onEdit = { onEditSub(row.sub) }, onSettings = { onSubSettings(row.sub) }, onShareLink = { onShareSubLink(row.sub) },
                             onShareAll = { onShareSubAll(row.sub) }, onDelete = { onRequestDeleteSub(row.sub) }
                         )
                         is ListRow.Child -> ChildRow(row.isLast, m) {
@@ -243,7 +247,7 @@ private fun relativeTime(ms: Long): String {
 @Composable
 private fun GroupHeader(
     row: ListRow.Group, isRefreshing: Boolean, isPinging: Boolean, modifier: Modifier,
-    onToggle: () -> Unit, onPing: () -> Unit, onRefresh: () -> Unit, onEdit: () -> Unit,
+    onToggle: () -> Unit, onPing: () -> Unit, onRefresh: () -> Unit, onEdit: () -> Unit, onSettings: () -> Unit,
     onShareLink: () -> Unit, onShareAll: () -> Unit, onDelete: () -> Unit
 ) {
     val sub = row.sub
@@ -259,6 +263,14 @@ private fun GroupHeader(
         add(if (row.visible.size != row.total) "${row.visible.size}/${row.total} servers" else "${row.total} servers")
         if (daysLeft != null) add(if (daysLeft < 0) "expired" else "${daysLeft}d left")
         relativeTime(sub.lastUpdatedMs).takeIf { it.isNotEmpty() }?.let { add("updated $it") }
+        if (sub.autoUpdateEnabled) add("Auto ${sub.autoUpdateIntervalHours}h")
+        when (sub.connectMode) {
+            GroupConnectMode.LOWEST_DELAY -> add(if (sub.autoPingEnabled) "Lowest ${sub.autoPingIntervalMinutes}m" else "Lowest")
+            GroupConnectMode.RANDOM -> add("Random")
+            GroupConnectMode.LAST_USED -> {}
+        }
+        if (sub.dataSaver.enabled) add("Saver")
+        if (sub.autoSortEnabled) add("Sort: ${sub.autoSortBy.label}")
     }
     val warn = daysLeft != null && daysLeft <= 3
 
@@ -290,6 +302,7 @@ private fun GroupHeader(
                         }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             DropdownMenuItem(text = { Text("Edit group") }, leadingIcon = { Icon(Icons.Rounded.Edit, null) }, onClick = { menu = false; onEdit() })
+                            DropdownMenuItem(text = { Text("Settings") }, leadingIcon = { Icon(Icons.Rounded.Tune, null) }, onClick = { menu = false; onSettings() })
                             if (sub.url.isNotBlank()) DropdownMenuItem(text = { Text("Share subscription link") }, leadingIcon = { Icon(Icons.Rounded.Link, null) }, onClick = { menu = false; onShareLink() })
                             DropdownMenuItem(text = { Text("Share all servers") }, leadingIcon = { Icon(Icons.Rounded.Share, null) }, enabled = row.total > 0, onClick = { menu = false; onShareAll() })
                             DropdownMenuItem(text = { Text("Delete group", color = RoseError) }, leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = RoseError) }, onClick = { menu = false; onDelete() })

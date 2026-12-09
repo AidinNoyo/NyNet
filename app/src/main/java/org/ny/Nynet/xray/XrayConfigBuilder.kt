@@ -2,11 +2,13 @@ package org.ny.Nynet.xray
 
 import org.json.JSONArray
 import org.json.JSONObject
+import org.ny.Nynet.model.GroupDataSaverConfig
 import org.ny.Nynet.model.ProtocolType
 import org.ny.Nynet.model.RoutingMode
 import org.ny.Nynet.model.ServerConfig
 
 object XrayConfigBuilder {
+
     fun build(
         config: ServerConfig,
         routingMode: RoutingMode = RoutingMode.BYPASS_LAN_AND_IR,
@@ -17,13 +19,26 @@ object XrayConfigBuilder {
         allowInsecure: Boolean = false,
         enableMux: Boolean = false,
         enableFragment: Boolean = false,
-        includeInbounds: Boolean = true
+        includeInbounds: Boolean = true,
+        dataSaver: GroupDataSaverConfig? = null
     ): String {
+        val saver = dataSaver?.takeIf { it.enabled }
         val listenIp = if (lanShareEnabled) "0.0.0.0" else "127.0.0.1"
+        val sysPolicy = JSONObject().put("statsOutboundUplink", true).put("statsOutboundDownlink", true)
+        val policy = JSONObject().put("system", sysPolicy)
+        if (saver?.preferMuxAndLowKeepAlive == true) {
+            policy.put("levels", JSONObject().put("0", JSONObject()
+                .put("handshake", 4)
+                .put("connIdle", 120)
+                .put("uplinkOnly", 1)
+                .put("downlinkOnly", 2)
+            ))
+        }
+
         val root = JSONObject()
             .put("log", JSONObject().put("loglevel", "warning"))
             .put("stats", JSONObject())
-            .put("policy", JSONObject().put("system", JSONObject().put("statsOutboundUplink", true).put("statsOutboundDownlink", true)))
+            .put("policy", policy)
 
         if (includeInbounds) {
             root.put("dns", JSONObject().put("servers", JSONArray().put("localhost").put(dnsServer)))
@@ -38,8 +53,10 @@ object XrayConfigBuilder {
             root.put("inbounds", JSONArray())
         }
 
+        val effectiveMux = enableMux || (saver?.preferMuxAndLowKeepAlive == true)
+        val muxConcurrency = if (saver?.preferMuxAndLowKeepAlive == true) 4 else 8
         val outbounds = JSONArray()
-            .put(buildOutbound(config, allowInsecure || config.allowInsecure, enableMux, enableFragment))
+            .put(buildOutbound(config, allowInsecure || config.allowInsecure, effectiveMux, muxConcurrency, enableFragment))
             .put(JSONObject().put("tag", "direct").put("protocol", "freedom"))
             .put(JSONObject().put("tag", "block").put("protocol", "blackhole"))
         if (enableFragment) {
@@ -50,14 +67,53 @@ object XrayConfigBuilder {
 
         val privateCidrs = JSONArray().put("10.0.0.0/8").put("172.16.0.0/12").put("192.168.0.0/16").put("127.0.0.0/8").put("fc00::/7")
         val rules = JSONArray().put(JSONObject().put("type", "field").put("ip", privateCidrs).put("outboundTag", "direct"))
-        if (routingMode == RoutingMode.BYPASS_LAN_AND_IR) {
+        if (routingMode == RoutingMode.BYPASS_LAN_AND_IR || saver?.smartDirectBypass == true) {
             rules.put(JSONObject().put("type", "field").put("domain", JSONArray().put("regexp:.*\\.ir$")).put("outboundTag", "direct"))
+        }
+        if (saver != null) {
+            if (saver.smartDirectBypass) {
+                rules.put(JSONObject().put("type", "field").put("ip", JSONArray().put("224.0.0.0/4").put("ff00::/8")).put("outboundTag", "direct"))
+                rules.put(JSONObject().put("type", "field").put("network", "udp").put("port", "123").put("outboundTag", "direct"))
+            }
+            if (saver.blockAdsAndTrackers) {
+                val adDomains = JSONArray()
+                    .put("domain:doubleclick.net")
+                    .put("domain:googlesyndication.com")
+                    .put("domain:google-analytics.com")
+                    .put("domain:googletagmanager.com")
+                    .put("domain:app-measurement.com")
+                    .put("domain:adservice.google.com")
+                    .put("domain:ads.yahoo.com")
+                    .put("domain:adnxs.com")
+                    .put("domain:criteo.com")
+                    .put("domain:taboola.com")
+                    .put("domain:outbrain.com")
+                    .put("domain:scorecardresearch.com")
+                    .put("domain:branch.io")
+                    .put("domain:appsflyer.com")
+                    .put("domain:adjust.com")
+                    .put("domain:crashlytics.com")
+                    .put("domain:sentry.io")
+                    .put("domain:mixpanel.com")
+                    .put("domain:amplitude.com")
+                    .put("domain:segment.io")
+                    .put("domain:clarity.ms")
+                    .put("domain:mc.yandex.ru")
+                    .put("domain:umeng.com")
+                    .put("domain:telemetry.mozilla.org")
+                    .put("domain:vortex.data.microsoft.com")
+                rules.put(JSONObject().put("type", "field").put("domain", adDomains).put("outboundTag", "block"))
+            }
+            if (saver.blockQuicAndTorrent) {
+                rules.put(JSONObject().put("type", "field").put("protocol", JSONArray().put("bittorrent")).put("outboundTag", "block"))
+                rules.put(JSONObject().put("type", "field").put("network", "udp").put("port", "443").put("outboundTag", "block"))
+            }
         }
         root.put("routing", JSONObject().put("domainStrategy", "AsIs").put("rules", rules))
         return root.toString(2)
     }
 
-    private fun buildOutbound(c: ServerConfig, allowInsecure: Boolean, enableMux: Boolean, enableFragment: Boolean): JSONObject {
+    private fun buildOutbound(c: ServerConfig, allowInsecure: Boolean, enableMux: Boolean, muxConcurrency: Int, enableFragment: Boolean): JSONObject {
         val out = JSONObject().put("tag", "proxy")
         when (c.protocol) {
             ProtocolType.VLESS -> {
@@ -124,7 +180,7 @@ object XrayConfigBuilder {
             }
             out.put("streamSettings", stream)
         }
-        if (enableMux && c.flow.isBlank() && c.network != "xhttp") out.put("mux", JSONObject().put("enabled", true).put("concurrency", 8))
+        if (enableMux && c.flow.isBlank() && c.network != "xhttp") out.put("mux", JSONObject().put("enabled", true).put("concurrency", muxConcurrency))
         return out
     }
 }

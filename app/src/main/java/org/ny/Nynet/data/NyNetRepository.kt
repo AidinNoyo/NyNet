@@ -36,6 +36,9 @@ class NyNetRepository private constructor(context: Context) {
     private val _allowInsecure = MutableStateFlow(false); val allowInsecure: StateFlow<Boolean> = _allowInsecure.asStateFlow()
     private val _dynamicIslandEnabled = MutableStateFlow(true); val dynamicIslandEnabled: StateFlow<Boolean> = _dynamicIslandEnabled.asStateFlow()
     private val _widgetsEnabled = MutableStateFlow(true); val widgetsEnabled: StateFlow<Boolean> = _widgetsEnabled.asStateFlow()
+    private val _pingMode = MutableStateFlow(PingMode.PROXY_GET); val pingMode: StateFlow<PingMode> = _pingMode.asStateFlow()
+    private val _pingTimeoutSec = MutableStateFlow(5); val pingTimeoutSec: StateFlow<Int> = _pingTimeoutSec.asStateFlow()
+    private val _pingTestUrl = MutableStateFlow(DEFAULT_PING_TEST_URL); val pingTestUrl: StateFlow<String> = _pingTestUrl.asStateFlow()
 
     private val usageLock = Any()
     private val pendingUsage = HashMap<String, LongArray>()
@@ -49,6 +52,42 @@ class NyNetRepository private constructor(context: Context) {
     fun selectConfig(id: String) {
         _selectedConfigId.value = id
         prefs.edit().putString("selected_id", id).apply()
+        markConfigUsed(id)
+    }
+
+    fun markConfigUsed(id: String) {
+        val now = System.currentTimeMillis()
+        var touchedSubId: String? = null
+        val updated = _configs.value.map { c ->
+            if (c.id == id) {
+                touchedSubId = c.subscriptionId
+                c.copy(lastUsedAtMs = now)
+            } else c
+        }
+        val finalList = touchedSubId?.let { applyGroupAutoSort(updated, setOf(it)) } ?: updated
+        _configs.value = finalList
+        saveConfigs(finalList)
+    }
+
+    private fun applyGroupAutoSort(list: List<ServerConfig>, onlySubIds: Set<String>? = null): List<ServerConfig> {
+        val activeSubs = _subscriptions.value.filter { it.autoSortEnabled && (onlySubIds == null || it.id in onlySubIds) }
+        if (activeSubs.isEmpty()) return list
+        val mutable = list.toMutableList()
+        for (sub in activeSubs) {
+            val indices = mutableListOf<Int>()
+            val items = mutableListOf<ServerConfig>()
+            mutable.forEachIndexed { idx, cfg ->
+                if (cfg.subscriptionId == sub.id) {
+                    indices.add(idx)
+                    items.add(cfg)
+                }
+            }
+            if (indices.size > 1) {
+                val sorted = sortConfigsForGroup(items, sub.autoSortBy)
+                indices.forEachIndexed { i, targetIdx -> mutable[targetIdx] = sorted[i] }
+            }
+        }
+        return mutable
     }
 
     private fun selectOrClear(id: String?) {
@@ -90,18 +129,31 @@ class NyNetRepository private constructor(context: Context) {
     fun isDynamicIslandEnabled(): Boolean = _dynamicIslandEnabled.value
     fun setWidgetsEnabled(v: Boolean) { _widgetsEnabled.value = v; prefs.edit().putBoolean("widgets_enabled", v).apply() }
     fun isWidgetsEnabled(): Boolean = _widgetsEnabled.value
+    fun setPingMode(m: PingMode) { _pingMode.value = m; prefs.edit().putString("ping_mode", m.name).apply() }
+    fun setPingTimeoutSec(sec: Int) {
+        val v = sec.coerceIn(5, 15)
+        _pingTimeoutSec.value = v
+        prefs.edit().putInt("ping_timeout_sec", v).apply()
+    }
+    fun setPingTestUrl(url: String) {
+        val clean = url.trim().ifBlank { DEFAULT_PING_TEST_URL }
+        _pingTestUrl.value = clean
+        prefs.edit().putString("ping_test_url", clean).apply()
+    }
 
     // ---------- configs ----------
     /** Adds standalone configs, skipping duplicates. Returns the number of configs actually added. */
     fun addConfigs(newConfigs: List<ServerConfig>): Int {
         if (newConfigs.isEmpty()) return 0
         val seen = _configs.value.filter { it.subscriptionId == null }.map { it.rawUri }.toHashSet()
+        val now = System.currentTimeMillis()
         val fresh = newConfigs.filter { it.rawUri.isBlank() || seen.add(it.rawUri) }
+            .mapIndexed { idx, c -> if (c.addedAtMs > 0L) c else c.copy(addedAtMs = now + idx) }
         if (fresh.isEmpty()) return 0
         val updated = _configs.value + fresh
         _configs.value = updated
-        if (_selectedConfigId.value == null || updated.none { it.id == _selectedConfigId.value }) selectConfig(updated.first().id)
         saveConfigs(updated)
+        if (_selectedConfigId.value == null || updated.none { it.id == _selectedConfigId.value }) selectConfig(updated.first().id)
         return fresh.size
     }
 
@@ -112,26 +164,38 @@ class NyNetRepository private constructor(context: Context) {
         val byKey = existingInGroup.associateBy { "${it.protocol.name}|${it.address}|${it.port}|${it.name}" }
         val byEndpoint = existingInGroup.associateBy { endpointKey(it) }
         val used = HashSet<String>()
-        val merged = newConfigs.map { c ->
+        val baseAddedMs = System.currentTimeMillis()
+        val merged = newConfigs.mapIndexed { idx, c ->
             val old = (byUri[c.rawUri] ?: byKey["${c.protocol.name}|${c.address}|${c.port}|${c.name}"] ?: byEndpoint[endpointKey(c)])
                 ?.takeIf { used.add(it.id) }
-            if (old != null) c.copy(id = old.id, pingMs = old.pingMs, uploadBytes = old.uploadBytes, downloadBytes = old.downloadBytes) else c
+            if (old != null) c.copy(id = old.id, pingMs = old.pingMs, uploadBytes = old.uploadBytes, downloadBytes = old.downloadBytes, addedAtMs = if (old.addedAtMs > 0L) old.addedAtMs else baseAddedMs + idx, lastUsedAtMs = old.lastUsedAtMs) else c.copy(addedAtMs = if (c.addedAtMs > 0L) c.addedAtMs else baseAddedMs + idx)
         }
+        val existingGroup = _subscriptions.value.firstOrNull { it.id == group.id }
+        val mergedGroup = if (existingGroup != null) {
+            group.copy(
+                autoUpdateEnabled = existingGroup.autoUpdateEnabled,
+                autoUpdateIntervalHours = existingGroup.autoUpdateIntervalHours,
+                connectMode = existingGroup.connectMode,
+                autoPingEnabled = existingGroup.autoPingEnabled,
+                autoPingIntervalMinutes = existingGroup.autoPingIntervalMinutes,
+                lastPingedMs = existingGroup.lastPingedMs,
+                dataSaver = existingGroup.dataSaver, autoSortEnabled = existingGroup.autoSortEnabled, autoSortBy = existingGroup.autoSortBy)
+        } else group
         val oldIdx = _subscriptions.value.indexOfFirst { it.id == group.id }
-        val updatedSubs = _subscriptions.value.toMutableList().apply { if (oldIdx >= 0) set(oldIdx, group) else add(group) }
-        val updatedConfigs = _configs.value.filterNot { it.subscriptionId == group.id } + merged
+        val updatedSubs = _subscriptions.value.toMutableList().apply { if (oldIdx >= 0) set(oldIdx, mergedGroup) else add(mergedGroup) }
+        val rawUpdatedConfigs = _configs.value.filterNot { it.subscriptionId == group.id } + merged
         _subscriptions.value = updatedSubs
+        val updatedConfigs = applyGroupAutoSort(rawUpdatedConfigs, setOf(group.id))
         _configs.value = updatedConfigs
+        saveSubscriptions(updatedSubs)
+        saveConfigs(updatedConfigs)
 
         val sel = _selectedConfigId.value
         if (sel == null || updatedConfigs.none { it.id == sel }) {
             val fallback = prevSelected?.let { p -> merged.firstOrNull { endpointKey(it) == endpointKey(p) } } ?: updatedConfigs.firstOrNull()
             fallback?.let { selectConfig(it.id) }
         }
-        saveSubscriptions(updatedSubs)
-        saveConfigs(updatedConfigs)
-    }
-
+}
     fun moveSubscription(fromIndex: Int, toIndex: Int) {
         val list = _subscriptions.value.toMutableList()
         if (fromIndex !in list.indices || toIndex !in list.indices || fromIndex == toIndex) return
@@ -158,21 +222,85 @@ class NyNetRepository private constructor(context: Context) {
         saveSubscriptions(updated)
     }
 
+    fun updateSubscriptionSettings(
+        subId: String,
+        autoUpdateEnabled: Boolean,
+        autoUpdateIntervalHours: Int,
+        connectMode: GroupConnectMode,
+        autoPingEnabled: Boolean,
+        autoPingIntervalMinutes: Int,
+        dataSaver: GroupDataSaverConfig,
+        autoSortEnabled: Boolean = false,
+        autoSortBy: GroupSortBy = GroupSortBy.PING
+    ) {
+        val updated = _subscriptions.value.map { s ->
+            if (s.id == subId) s.copy(
+                autoUpdateEnabled = autoUpdateEnabled && s.url.isNotBlank(),
+                autoUpdateIntervalHours = autoUpdateIntervalHours.coerceIn(1, 72),
+                connectMode = connectMode,
+                autoPingEnabled = autoPingEnabled && connectMode == GroupConnectMode.LOWEST_DELAY,
+                autoPingIntervalMinutes = autoPingIntervalMinutes.coerceIn(1, 60),
+                dataSaver = dataSaver,
+                autoSortEnabled = autoSortEnabled,
+                autoSortBy = autoSortBy
+            ) else s
+        }
+        _subscriptions.value = updated
+        saveSubscriptions(updated)
+
+        val sorted = applyGroupAutoSort(_configs.value, setOf(subId))
+        if (sorted != _configs.value) {
+            _configs.value = sorted
+            saveConfigs(sorted)
+        }
+    }
+
+    fun markGroupPinged(subId: String, timestampMs: Long = System.currentTimeMillis()) {
+        val updated = _subscriptions.value.map { s ->
+            if (s.id == subId) s.copy(lastPingedMs = timestampMs) else s
+        }
+        _subscriptions.value = updated
+        saveSubscriptions(updated)
+    }
+
+    fun selectFastestInGroup(subId: String): ServerConfig? {
+        val best = _configs.value
+            .filter { it.subscriptionId == subId && (it.pingMs ?: -1) > 0 }
+            .minByOrNull { it.pingMs!! }
+        if (best != null) selectConfig(best.id)
+        return best
+    }
+
+    fun selectRandomInGroup(subId: String): ServerConfig? {
+        val groupConfigs = _configs.value.filter { it.subscriptionId == subId }
+        val pool = groupConfigs.filter { (it.pingMs ?: -1) > 0 }.ifEmpty { groupConfigs }
+        val chosen = pool.randomOrNull()
+        if (chosen != null) selectConfig(chosen.id)
+        return chosen
+    }
     fun updateConfig(updatedConfig: ServerConfig) {
         val updated = _configs.value.map { c ->
             if (c.id != updatedConfig.id) c
             else updatedConfig.copy(
-                uploadBytes = c.uploadBytes, downloadBytes = c.downloadBytes,
+                uploadBytes = c.uploadBytes, downloadBytes = c.downloadBytes, addedAtMs = c.addedAtMs, lastUsedAtMs = c.lastUsedAtMs,
                 pingMs = if (c.address != updatedConfig.address || c.port != updatedConfig.port) null else c.pingMs
             )
         }
-        _configs.value = updated
-        saveConfigs(updated)
+        val sid = updatedConfig.subscriptionId
+        val sub = sid?.let { id -> _subscriptions.value.firstOrNull { it.id == id } }
+        val finalList = if (sub != null && sub.autoSortEnabled && sub.autoSortBy == GroupSortBy.NAME) applyGroupAutoSort(updated, setOf(sub.id)) else updated
+        _configs.value = finalList
+        saveConfigs(finalList)
     }
 
     fun updatePings(pingMap: Map<String, Int>) {
-        _configs.update { list -> list.map { c -> pingMap[c.id]?.let { c.copy(pingMs = it) } ?: c } }
-        saveConfigs(_configs.value)
+        val mapped = _configs.value.map { c -> pingMap[c.id]?.let { c.copy(pingMs = it) } ?: c }
+        val pingSubs = _subscriptions.value
+            .filter { it.autoSortEnabled && it.autoSortBy == GroupSortBy.PING }
+            .mapTo(HashSet()) { it.id }
+        val finalConfigs = if (pingSubs.isNotEmpty()) applyGroupAutoSort(mapped, pingSubs) else mapped
+        _configs.value = finalConfigs
+        saveConfigs(finalConfigs)
     }
 
     fun sortByPing() {
@@ -265,7 +393,40 @@ class NyNetRepository private constructor(context: Context) {
         val subsArr = JSONArray(prefs.getString("subs_json", "[]") ?: "[]")
         _subscriptions.value = (0 until subsArr.length()).map { i ->
             val o = subsArr.getJSONObject(i)
-            SubscriptionGroup(o.getString("id"), o.getString("name"), o.getString("url"), o.optLong("uploadBytes", 0L), o.optLong("downloadBytes", 0L), o.optLong("totalBytes", 0L), o.optLong("expireTimestampSec", 0L), o.optLong("lastUpdatedMs", 0L))
+            val dsObj = o.optJSONObject("dataSaver")
+            val ds = if (dsObj != null) GroupDataSaverConfig(
+                enabled = dsObj.optBoolean("enabled", false),
+                autoDisconnectOnIdle = dsObj.optBoolean("autoDisconnectOnIdle", true),
+                idleMinutes = dsObj.optInt("idleMinutes", 10),
+                disconnectOnScreenOff = dsObj.optBoolean("disconnectOnScreenOff", true),
+                screenOffMinutes = dsObj.optInt("screenOffMinutes", 2),
+                blockAdsAndTrackers = dsObj.optBoolean("blockAdsAndTrackers", true),
+                blockQuicAndTorrent = dsObj.optBoolean("blockQuicAndTorrent", true),
+                preferMuxAndLowKeepAlive = dsObj.optBoolean("preferMuxAndLowKeepAlive", true),
+                smartDirectBypass = dsObj.optBoolean("smartDirectBypass", true)
+            ) else GroupDataSaverConfig()
+            val modeRaw = o.optString("connectMode", "")
+            val parsedMode = runCatching { GroupConnectMode.valueOf(modeRaw) }.getOrNull()
+                ?: if (o.optBoolean("autoConnectFastest", false)) GroupConnectMode.LOWEST_DELAY else GroupConnectMode.LAST_USED
+            SubscriptionGroup(
+                id = o.getString("id"),
+                name = o.getString("name"),
+                url = o.getString("url"),
+                uploadBytes = o.optLong("uploadBytes", 0L),
+                downloadBytes = o.optLong("downloadBytes", 0L),
+                totalBytes = o.optLong("totalBytes", 0L),
+                expireTimestampSec = o.optLong("expireTimestampSec", 0L),
+                lastUpdatedMs = o.optLong("lastUpdatedMs", 0L),
+                autoUpdateEnabled = o.optBoolean("autoUpdateEnabled", false),
+                autoUpdateIntervalHours = o.optInt("autoUpdateIntervalHours", 6),
+                connectMode = parsedMode,
+                autoPingEnabled = o.optBoolean("autoPingEnabled", false),
+                autoPingIntervalMinutes = o.optInt("autoPingIntervalMinutes", 15),
+                lastPingedMs = o.optLong("lastPingedMs", 0L),
+                dataSaver = ds,
+                autoSortEnabled = o.optBoolean("autoSortEnabled", false),
+                autoSortBy = runCatching { GroupSortBy.valueOf(o.optString("autoSortBy", GroupSortBy.PING.name)) }.getOrDefault(GroupSortBy.PING)
+            )
         }
         val cfgArr = JSONArray(prefs.getString("configs_json", "[]") ?: "[]")
         _configs.value = (0 until cfgArr.length()).map { i ->
@@ -281,7 +442,9 @@ class NyNetRepository private constructor(context: Context) {
                 alterId = o.optInt("alterId", 0), rawUri = o.optString("rawUri", ""),
                 subscriptionId = o.optString("subscriptionId").takeIf { it.isNotBlank() && it != "null" },
                 pingMs = if (o.has("pingMs") && !o.isNull("pingMs")) o.getInt("pingMs") else null,
-                uploadBytes = o.optLong("uploadBytes", 0L), downloadBytes = o.optLong("downloadBytes", 0L)
+                uploadBytes = o.optLong("uploadBytes", 0L), downloadBytes = o.optLong("downloadBytes", 0L),
+                addedAtMs = o.optLong("addedAtMs", 0L).let { if (it > 0L) it else (i + 1).toLong() },
+                lastUsedAtMs = o.optLong("lastUsedAtMs", 0L)
             )
         }
         val savedId = prefs.getString("selected_id", null)
@@ -297,7 +460,7 @@ class NyNetRepository private constructor(context: Context) {
                 .put("sni", c.sni).put("host", c.host).put("path", c.path).put("flow", c.flow).put("publicKey", c.publicKey)
                 .put("shortId", c.shortId).put("fingerprint", c.fingerprint).put("alpn", c.alpn).put("serviceName", c.serviceName).put("xhttpMode", c.xhttpMode).put("xhttpExtra", c.xhttpExtra).put("spiderX", c.spiderX)
                 .put("method", c.method).put("alterId", c.alterId).put("rawUri", c.rawUri).put("subscriptionId", c.subscriptionId)
-                .put("pingMs", c.pingMs).put("uploadBytes", c.uploadBytes).put("downloadBytes", c.downloadBytes))
+                .put("pingMs", c.pingMs).put("uploadBytes", c.uploadBytes).put("downloadBytes", c.downloadBytes).put("addedAtMs", c.addedAtMs).put("lastUsedAtMs", c.lastUsedAtMs))
         }
         prefs.edit().putString("configs_json", arr.toString()).apply()
     }
@@ -306,8 +469,34 @@ class NyNetRepository private constructor(context: Context) {
     private fun saveSubscriptions(list: List<SubscriptionGroup>) {
         val arr = JSONArray()
         list.forEach { s ->
-            arr.put(JSONObject().put("id", s.id).put("name", s.name).put("url", s.url).put("uploadBytes", s.uploadBytes)
-                .put("downloadBytes", s.downloadBytes).put("totalBytes", s.totalBytes).put("expireTimestampSec", s.expireTimestampSec).put("lastUpdatedMs", s.lastUpdatedMs))
+            val dsObj = JSONObject()
+                .put("enabled", s.dataSaver.enabled)
+                .put("autoDisconnectOnIdle", s.dataSaver.autoDisconnectOnIdle)
+                .put("idleMinutes", s.dataSaver.idleMinutes)
+                .put("disconnectOnScreenOff", s.dataSaver.disconnectOnScreenOff)
+                .put("screenOffMinutes", s.dataSaver.screenOffMinutes)
+                .put("blockAdsAndTrackers", s.dataSaver.blockAdsAndTrackers)
+                .put("blockQuicAndTorrent", s.dataSaver.blockQuicAndTorrent)
+                .put("preferMuxAndLowKeepAlive", s.dataSaver.preferMuxAndLowKeepAlive)
+                .put("smartDirectBypass", s.dataSaver.smartDirectBypass)
+            arr.put(
+                JSONObject()
+                    .put("id", s.id)
+                    .put("name", s.name)
+                    .put("url", s.url)
+                    .put("uploadBytes", s.uploadBytes)
+                    .put("downloadBytes", s.downloadBytes)
+                    .put("totalBytes", s.totalBytes)
+                    .put("expireTimestampSec", s.expireTimestampSec)
+                    .put("lastUpdatedMs", s.lastUpdatedMs)
+                    .put("autoUpdateEnabled", s.autoUpdateEnabled)
+                    .put("autoUpdateIntervalHours", s.autoUpdateIntervalHours)
+                    .put("connectMode", s.connectMode.name)
+                    .put("autoPingEnabled", s.autoPingEnabled)
+                    .put("autoPingIntervalMinutes", s.autoPingIntervalMinutes)
+                    .put("lastPingedMs", s.lastPingedMs)
+                    .put("dataSaver", dsObj)
+            .put("autoSortEnabled", s.autoSortEnabled).put("autoSortBy", s.autoSortBy.name))
         }
         prefs.edit().putString("subs_json", arr.toString()).apply()
     }

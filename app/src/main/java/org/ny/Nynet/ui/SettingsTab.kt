@@ -26,6 +26,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import org.ny.Nynet.model.AppRoutingMode
+import org.ny.Nynet.model.DEFAULT_PING_TEST_URL
+import org.ny.Nynet.model.PingMode
 import org.ny.Nynet.model.RoutingMode
 import org.ny.Nynet.network.NetworkUtils
 import org.ny.Nynet.service.HyperIslandHelper
@@ -57,12 +59,19 @@ internal fun SettingsTab(
     onPortsSave: (Int, Int) -> Unit,
     onFragmentChange: (Boolean) -> Unit,
     onMuxChange: (Boolean) -> Unit,
-    onInsecureChange: (Boolean) -> Unit
+    onInsecureChange: (Boolean) -> Unit,
+    pingMode: PingMode,
+    onPingModeChange: (PingMode) -> Unit,
+    pingTimeoutSec: Int,
+    onPingTimeoutChange: (Int) -> Unit,
+    pingTestUrl: String,
+    onPingTestUrlSave: (String) -> Unit
 ) {
     val context = LocalContext.current
     var dnsText by remember(dnsServer) { mutableStateOf(dnsServer) }
     var httpText by remember(httpPort) { mutableStateOf(httpPort.toString()) }
     var socksText by remember(socksPort) { mutableStateOf(socksPort.toString()) }
+    var testUrlText by remember(pingTestUrl) { mutableStateOf(pingTestUrl) }
     var lanIps by remember { mutableStateOf(NetworkUtils.getLanEndpoints()) }
     val isXiaomi = remember { HyperIslandHelper.isXiaomiDevice() }
     val hyperReady = remember(dynamicIsland) { HyperIslandHelper.canPostLiveUpdates(context) }
@@ -248,6 +257,68 @@ internal fun SettingsTab(
                 SettingToggleRow("Mux Multiplexing", "Concurrency 8 over single connection", enableMux, onMuxChange)
                 HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = BorderSubtle.copy(0.5f))
                 SettingToggleRow("Allow Insecure TLS", "Skip certificate verification", allowInsecure, onInsecureChange)
+            }
+        }
+
+        item { SettingsSectionTitle("ADVANCED", Icons.Rounded.Tune) }
+        item {
+            SettingsCard {
+                Text("Ping mode", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Spacer(Modifier.height(6.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    PingMode.entries.chunked(2).forEach { pair ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            pair.forEach { mode ->
+                                FilterChip(
+                                    selected = pingMode == mode,
+                                    onClick = { onPingModeChange(mode) },
+                                    label = { Text(mode.label, fontSize = 12.sp, maxLines = 1) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = BorderSubtle.copy(0.7f))
+                NyNetTrackSlider(
+                    label = "Ping timeout",
+                    valueText = "${pingTimeoutSec}s",
+                    value = pingTimeoutSec,
+                    minValue = 5,
+                    maxValue = 15,
+                    snapPoints = listOf(5, 10, 15),
+                    unitSuffix = "s",
+                    enabled = true,
+                    accentColor = CyanAccent,
+                    onValueChange = onPingTimeoutChange
+                )
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = BorderSubtle.copy(0.7f))
+                Text("URL test setting", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = testUrlText,
+                        onValueChange = { testUrlText = it },
+                        label = { Text("Test URL") },
+                        placeholder = { Text(DEFAULT_PING_TEST_URL, fontSize = 12.sp) },
+                        trailingIcon = {
+                            if (testUrlText != DEFAULT_PING_TEST_URL) {
+                                IconButton(onClick = {
+                                    testUrlText = DEFAULT_PING_TEST_URL
+                                    onPingTestUrlSave(DEFAULT_PING_TEST_URL)
+                                }) {
+                                    Icon(Icons.Rounded.RestartAlt, "Reset default URL", tint = TextSecondary)
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Button(onClick = { onPingTestUrlSave(testUrlText) }) { Text("Save") }
+                }
             }
         }
     }

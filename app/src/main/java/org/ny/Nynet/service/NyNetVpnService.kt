@@ -1,10 +1,16 @@
 package org.ny.Nynet.service
 
 import org.ny.Nynet.widget.NyNetWidgetUpdater
-import android.app.*
+import android.service.quicksettings.TileService
 import android.content.ComponentName
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.net.TrafficStats
@@ -12,9 +18,11 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.Process
-import android.service.quicksettings.TileService
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.ny.Nynet.MainActivity
 import org.ny.Nynet.R
 import org.ny.Nynet.data.NyNetRepository
@@ -55,7 +63,8 @@ class NyNetVpnService : VpnService() {
     private var tunPfd: ParcelFileDescriptor? = null
     private var monitorJob: Job? = null
     private var startJob: Job? = null
-    // Bumped on every start/stop so a slow, superseded start can never overwrite the newer state.
+    private var screenOffJob: Job? = null
+    private var screenReceiver: BroadcastReceiver? = null
     private val generation = AtomicInteger(0)
     private lateinit var repo: NyNetRepository
     private lateinit var bridge: Libv2rayBridge
@@ -105,7 +114,6 @@ class NyNetVpnService : VpnService() {
             }
             ACTION_START -> startTunnel()
         }
-        // Not sticky: a system restart with a null intent would leave a service that never calls startForeground().
         return START_NOT_STICKY
     }
 
@@ -114,13 +122,48 @@ class NyNetVpnService : VpnService() {
         else startForeground(NOTIFICATION_ID, notif)
     }
 
+    private fun clearScreenMonitor() {
+        screenOffJob?.cancel()
+        screenOffJob = null
+        screenReceiver?.let { runCatching { unregisterReceiver(it) } }
+        screenReceiver = null
+    }
+
+    private fun setupScreenSaverMonitor(saver: GroupDataSaverConfig?, myGen: Int) {
+        clearScreenMonitor()
+        if (saver == null || !saver.enabled || !saver.disconnectOnScreenOff) return
+        val delayMs = saver.screenOffMinutes.coerceIn(1, 30) * 60_000L
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        screenOffJob?.cancel()
+                        screenOffJob = scope.launch {
+                            delay(delayMs)
+                            if (myGen == generation.get() && _stats.value.state == ConnectionState.CONNECTED) {
+                                stopTunnel("Disconnected (screen-off saver)")
+                            }
+                        }
+                    }
+                    Intent.ACTION_SCREEN_ON -> {
+                        screenOffJob?.cancel()
+                        screenOffJob = null
+                    }
+                }
+            }
+        }
+        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_SCREEN_ON) }
+        ContextCompat.registerReceiver(this, r, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        screenReceiver = r
+    }
+
     private fun startTunnel() {
         val myGen = generation.incrementAndGet()
         startJob?.cancel(); monitorJob?.cancel()
+        clearScreenMonitor()
 
         val cfg = repo.getSelectedConfig()
         if (cfg == null) {
-            // startForegroundService() requires startForeground() even if we bail out right away.
             enterForeground(buildNotif(ConnectionState.CONNECTING, shouldFloat = false))
             NyNetWidgetUpdater.updateAll(applicationContext)
             stopTunnel("No config selected")
@@ -129,6 +172,10 @@ class NyNetVpnService : VpnService() {
         runCatching { bridge.stopCore() }
         runCatching { tunPfd?.close() }
         tunPfd = null
+
+        val dataSaver = cfg.subscriptionId
+            ?.let { sid -> repo.subscriptions.value.firstOrNull { it.id == sid }?.dataSaver }
+            ?.takeIf { it.enabled }
 
         activeConfigId = cfg.id
         activeServerName = cfg.name
@@ -152,21 +199,35 @@ class NyNetVpnService : VpnService() {
                 val pfd = builder.establish() ?: error("VPN permission denied")
                 if (myGen != generation.get()) { runCatching { pfd.close() }; return@launch }
                 tunPfd = pfd
-                val json = XrayConfigBuilder.build(cfg, repo.routingMode.value, repo.dnsServer.value, socksPort, httpPort, lan, repo.allowInsecure.value, repo.enableMux.value, repo.enableFragment.value)
+                val json = XrayConfigBuilder.build(
+                    config = cfg,
+                    routingMode = repo.routingMode.value,
+                    dnsServer = repo.dnsServer.value,
+                    socksPort = socksPort,
+                    httpPort = httpPort,
+                    lanShareEnabled = lan,
+                    allowInsecure = repo.allowInsecure.value,
+                    enableMux = repo.enableMux.value,
+                    enableFragment = repo.enableFragment.value,
+                    dataSaver = dataSaver
+                )
                 val coreOk = bridge.isCoreAvailable()
                 if (coreOk) bridge.startCore(json, pfd.fd, socksPort).getOrThrow()
                 if (myGen != generation.get()) return@launch
-                val msg = when {
+                repo.markConfigUsed(cfg.id)
+                val baseMsg = when {
                     coreOk && lan -> "Xray Active • LAN :$httpPort"
                     coreOk -> "Xray-core Active"
                     else -> "Core missing"
                 }
+                val msg = if (dataSaver != null && coreOk) "$baseMsg • Saver" else baseMsg
                 _stats.value = VpnRuntimeStats(ConnectionState.CONNECTED, cfg.id, coreLoaded = coreOk, lanShareActive = lan, httpProxyPort = httpPort, statusMessage = msg)
                 getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotif(ConnectionState.CONNECTED, shouldFloat = true))
                 NyNetWidgetUpdater.updateTraffic(applicationContext)
                 runCatching { TileService.requestListeningState(applicationContext, ComponentName(applicationContext, NyNetTileService::class.java)) }
                 NyNetWidgetUpdater.updateAll(applicationContext)
-                startTrafficLoop(cfg.id, coreOk, myGen)
+                setupScreenSaverMonitor(dataSaver, myGen)
+                startTrafficLoop(cfg.id, coreOk, myGen, dataSaver)
             }.onFailure {
                 if (it is CancellationException) throw it
                 if (myGen == generation.get()) stopTunnel("Error: ${it.message}")
@@ -174,12 +235,13 @@ class NyNetVpnService : VpnService() {
         }
     }
 
-    private fun startTrafficLoop(configId: String, coreOk: Boolean, myGen: Int) {
+    private fun startTrafficLoop(configId: String, coreOk: Boolean, myGen: Int, dataSaver: GroupDataSaverConfig?) {
         monitorJob?.cancel()
         monitorJob = scope.launch {
             val uid = Process.myUid()
             var pTx = TrafficStats.getUidTxBytes(uid).coerceAtLeast(0L); var pRx = TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
-            var sUp = 0L; var sDown = 0L; var sec = 0L
+            var sUp = 0L; var sDown = 0L; var sec = 0L; var idleSec = 0L
+            val idleLimitSec = if (dataSaver != null && dataSaver.autoDisconnectOnIdle) dataSaver.idleMinutes.coerceIn(3, 60) * 60L else Long.MAX_VALUE
             while (isActive && myGen == generation.get()) {
                 delay(1000); sec++
                 val (dUp, dDown) = if (coreOk) {
@@ -194,13 +256,17 @@ class NyNetVpnService : VpnService() {
                     val pair = (tx - pTx).coerceAtLeast(0L) to (rx - pRx).coerceAtLeast(0L); pTx = tx; pRx = rx; pair
                 }
                 if (!isActive || myGen != generation.get()) break
+                if (dUp == 0L && dDown == 0L) idleSec++ else idleSec = 0L
+                if (idleSec >= idleLimitSec) {
+                    stopTunnel("Disconnected (idle saver)")
+                    break
+                }
                 val hadFlow = dUp > 0L || dDown > 0L || lastUpBps > 0L || lastDownBps > 0L
                 sUp += dUp; sDown += dDown
                 lastUpBps = dUp; lastDownBps = dDown
                 lastSessionUp = sUp; lastSessionDown = sDown; lastDurationSec = sec
                 repo.addTrafficUsage(configId, dUp, dDown)
                 _stats.value = _stats.value.copy(uploadSpeedBps = dUp, downloadSpeedBps = dDown, sessionUploadBytes = sUp, sessionDownloadBytes = sDown, connectedDurationSec = sec)
-                // Never re-post the notification after the tunnel has been stopped (avoids ghost notifications).
                 if ((hadFlow || sec % 2L == 0L) && _stats.value.state == ConnectionState.CONNECTED) {
                     getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotif(ConnectionState.CONNECTED, shouldFloat = false))
                     NyNetWidgetUpdater.updateTraffic(applicationContext)
@@ -212,6 +278,7 @@ class NyNetVpnService : VpnService() {
     private fun stopTunnel(message: String = "Disconnected") {
         generation.incrementAndGet()
         startJob?.cancel(); monitorJob?.cancel()
+        clearScreenMonitor()
         runCatching { bridge.stopCore() }; runCatching { tunPfd?.close() }; tunPfd = null
         repo.flushTraffic()
         _stats.value = VpnRuntimeStats(ConnectionState.DISCONNECTED, coreLoaded = bridge.isCoreAvailable(), statusMessage = message)
@@ -263,6 +330,7 @@ class NyNetVpnService : VpnService() {
     override fun onDestroy() {
         generation.incrementAndGet()
         startJob?.cancel(); monitorJob?.cancel()
+        clearScreenMonitor()
         runCatching { bridge.stopCore() }; runCatching { tunPfd?.close() }
         repo.flushTraffic()
         scope.cancel(); super.onDestroy()
